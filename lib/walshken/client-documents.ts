@@ -76,6 +76,7 @@ export async function listClientDocuments(db:Db,viewer:Viewer,caseId:string,targ
     FROM client_document_events WHERE document_id=? AND org_id=? ORDER BY occurred_at DESC,id DESC LIMIT 100`,item.id,row.org_id):[];
   return json({documents:viewer.kind==="staff"?docs:docs.map(item=>({...item,hold_id:null,disposal_id:null})),requests,history,events,canManage:administrator(viewer),canConfigure,
     canDownload:administrator(viewer)||viewer.kind==="client"&&!!configuration?.client_download,
+    uploadsAvailable:await uploadScreeningMode(db)!=="unavailable",
     policy:canConfigure?configuration:null,watermark:canConfigure?await clientWatermarkPolicy(db,row.org_id):null});
 }
 
@@ -84,13 +85,19 @@ function validUploadName(name:string) {
   return name;
 }
 
-async function checkedFile(db:Db,filename:string,bytes:Buffer) {
+async function uploadScreeningMode(db:Db) {
   const scanner=await one(db,"SELECT id FROM integrations WHERE id='malware-scanner' AND enabled=1");
-  const deferred=!scanner&&process.env.WALSHKEN_CLIENT_MALWARE_SCANNING_REQUIRED==="0";
-  if(!deferred&&await scanBytes(db,bytes)==="infected")return fail(422,"This file did not pass malware screening. It was not added to the case.");
+  if(scanner)return "scan";
+  return process.env.WALSHKEN_CLIENT_MALWARE_SCANNING_REQUIRED==="0"?"deferred":"unavailable";
+}
+
+async function checkedFile(db:Db,filename:string,bytes:Buffer) {
+  const mode=await uploadScreeningMode(db);
+  if(mode==="unavailable")return fail(503,"Document uploads are paused until security screening is available.");
+  if(mode==="scan"&&await scanBytes(db,bytes)==="infected")return fail(422,"This file did not pass malware screening. It was not added to the case.");
   const inspected=await inspectDocument(validUploadName(filename),bytes);
   if(!clientDocumentMimes.includes(inspected.mime as typeof clientDocumentMimes[number])) return fail(400,"Choose a supported PDF, JPEG or PNG.");
-  return {...inspected,scanStatus:deferred?"Scanning deferred":"Clean",quality:await documentQualityFlags(inspected.filename,bytes)};
+  return {...inspected,scanStatus:mode==="deferred"?"Scanning deferred":"Clean",quality:await documentQualityFlags(inspected.filename,bytes)};
 }
 
 async function uploadForm(request:Request) {

@@ -1,5 +1,6 @@
 import {decryptSettings,fail,one,type Db} from "./server";
 import {validateEmailSettings} from "./staff-delivery";
+import {workspaceDatabase} from "./database";
 
 export type ClientEmailSender = {apiKey: string; from: string};
 
@@ -14,6 +15,12 @@ export async function clientEmailSender(db: Db) {
   if (!settings) return null;
   validateEmailSettings(settings);
   return settings;
+}
+
+export async function clientEmailAvailable() {
+  const db=workspaceDatabase();
+  if(!db)return false;
+  return clientEmailSender(db).then(Boolean).catch(()=>false);
 }
 
 export function clientEmailOrigin() {

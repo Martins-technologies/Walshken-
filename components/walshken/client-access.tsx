@@ -14,15 +14,16 @@ export async function clientRequest<T>(path:string, data?:Record<string,unknown>
 
 const titles:Record<Mode,string>={login:"Sign in to your portal",register:"Create your client account",reset:"Reset your password",verify:"Verify your email address","reset-code":"Set a new password"};
 type AccessReply={challengeId?:string;message?:string;verified?:boolean;resendAfter?:number};
-export function ClientAccess({mode:initial}:{mode:Mode}){
+export function ClientAccess({mode:initial,emailAvailable=true}:{mode:Mode;emailAvailable?:boolean}){
   const [mode,setMode]=useState(initial),[challenge,setChallenge]=useState(""),[email,setEmail]=useState(""),[busy,setBusy]=useState(false);
   const [notice,setNotice]=useState(""),[error,setError]=useState(""),[visible,setVisible]=useState(false),[mfaRequired,setMfaRequired]=useState(false);
   const [ready,setReady]=useState(false);
   useEffect(()=>setReady(true),[]);
+  const emailActionUnavailable=!emailAvailable&&(mode==="register"||mode==="reset");
   const challengeForm=mode==="verify"||mode==="reset-code";
   async function handle(event:FormEvent<HTMLFormElement>){
     event.preventDefault();
-    if(!ready||busy)return;
+    if(!ready||busy||emailActionUnavailable)return;
     setBusy(true);setError("");setNotice("");
     const form=Object.fromEntries(new FormData(event.currentTarget));
     try{
@@ -55,6 +56,8 @@ export function ClientAccess({mode:initial}:{mode:Mode}){
     <div className="client-auth-main"><section className="client-auth-panel" aria-labelledby="client-access-heading">
       <span className="client-symbol"><Icon name="lock" size={21}/></span>
       <h1 id="client-access-heading">{titles[mode]}</h1>
+      {emailActionUnavailable?<><p>{mode==="register"?"Online account registration is currently unavailable.":"Online password reset is currently unavailable."} Contact Walshken for help accessing the portal.</p>
+        <div className="client-form-actions"><Link className="btn btn-blue" href="/contact">Contact Walshken <Icon name="right" size={17}/></Link></div></>:<>
       <p>{challengeForm?"Use the code sent to your email.":mode==="reset"?"Enter the email address associated with your account.":mode==="register"?"Use an email address you can access for verification.":"Access your cases, documents and updates."}</p>
       <form method="post" className="client-form" key={mode} onSubmit={handle} aria-busy={busy}>
         {mode==="register"&&<label>Full legal name<input name="name" required maxLength={100} autoComplete="name"/></label>}
@@ -66,7 +69,7 @@ export function ClientAccess({mode:initial}:{mode:Mode}){
         {error&&<p className="client-alert" role="alert">{error}</p>}
         {notice&&<p className="client-success" role="status">{notice}</p>}
         <button className="btn btn-blue client-auth-submit" type="submit" disabled={!ready||busy}>{busy?"Please wait…":{login:"Sign in",register:"Send verification code",reset:"Send reset code",verify:"Verify and sign in","reset-code":"Save new password"}[mode]}<Icon name="right" size={17}/></button>
-      </form>
+      </form></>}
       <div className="client-auth-links">
        {challengeForm&&<button type="button" className="client-text" disabled={busy||!challenge} onClick={()=>void resend()}>Send another code</button>}
        {mode==="login"?<><Link href="/customer/sign-up">Create an account</Link><Link href="/customer/reset">Forgot password?</Link></>:<Link href="/customer/sign-in">Back to sign in</Link>}

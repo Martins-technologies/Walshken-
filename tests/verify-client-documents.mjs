@@ -93,6 +93,7 @@ await request("list",unverified,403);
 await request("list",stranger,404);
 await request("list",outsider,404);
 assert.equal((await data("list",owner,200)).documents.length,0);
+assert.equal((await data("list",owner,200)).uploadsAvailable,true);
 assert.equal((await data("list",owner,200)).requests[0].needs_submission,true);
 assert.equal((await data("list",owner,200)).watermark,null);
 assert.equal((await data("list",admin,200)).watermark.enabled,false);
@@ -103,6 +104,9 @@ await request("upload",owner,400,{body:form(Buffer.from("not a JPEG"),"bad.jpg")
 await request("upload",owner,413,{body:form(Buffer.alloc(3*1024*1024+1),"big.png")});
 await request("upload",owner,400,{body:form(png,"wrong-category.png",{category:"Supporting evidence"})});
 process.env.WALSHKEN_CLIENT_MALWARE_SCANNING_REQUIRED="1";
+const blocked=await data("list",owner,200);
+assert.equal(blocked.uploadsAvailable,false);
+assert.equal(blocked.requests[0].id,requirement);
 await request("upload",owner,503,{body:form(png,"valid.png")});
 process.env.WALSHKEN_CLIENT_MALWARE_SCANNING_REQUIRED="0";
 const nonce=randomUUID();

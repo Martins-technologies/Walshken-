@@ -67,6 +67,11 @@ export async function recordingStorage(db:Db,requireEnabled=true){
   if(!settings)return fail(409,"Connect private recording storage in Integrations first.");
   return validateStorage(settings as RecordingStorage);
 }
+export async function verifyPrivateStorageAccess(settings:RecordingStorage){
+  const validated=validateStorage(settings),client=storageClient(validated);
+  try{await client.send(new HeadBucketCommand({Bucket:validated.bucket}));}
+  finally{client.destroy();}
+}
 export async function verifyRecordingStorage(settings:RecordingStorage){
   const s=validateStorage(settings),client=storageClient(s),key=`walshken/verification/${crypto.randomUUID()}.txt`;
   try{

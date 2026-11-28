@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 const readiness = { WALSHKEN_TEST_READINESS: "1", WALSHKEN_TEST_EMPLOYMENT: "1" };
 const enterprise = { ...readiness, WALSHKEN_TEST_ENTERPRISE: "1", WALSHKEN_TEST_ENTERPRISE_ONLY: "1" };
 const suites = {
+  "client-production-access": ["tests/verify-production-client-access.mjs"],
   "client-security-phase-two": ["tests/verify-client-security-phase-two.mjs"],
   "client-communication": ["tests/verify-client-communication.mjs"],
   "client-journey": ["tests/verify-client-journey.mjs"],

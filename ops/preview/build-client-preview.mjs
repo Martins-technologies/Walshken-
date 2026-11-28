@@ -8,7 +8,10 @@ const schema = "walshken_client_qa";
 const runtime = schema + "_runtime";
 const firstFeatureMigration = "20261127090000";
 const firstEnhancementMigration = "20261128100000";
-const excluded = "20261123181740_staff_e_to_i_production.sql";
+const productionMigrations = new Set([
+  "20261123181740_staff_e_to_i_production.sql",
+  "20261129080000_client_portal_production_access.sql",
+]);
 const retiredRoles = ["walshken_preview_app", "walshken_production_app", "walshken_review_app", "walshken_role_qa_runtime"];
 const inertRoles = retiredRoles.map((_, index) => schema + "_unused_legacy_" + index);
 
@@ -235,7 +238,7 @@ $client_qa_customer_policies$;
 export async function buildPreviewSql(mode) {
   if (!["baseline", "feature", "enhancement"].includes(mode)) throw new Error("Choose baseline, feature, or enhancement");
   const drizzle = await migrations("drizzle");
-  const supabase = (await migrations("supabase/migrations")).filter(name => name !== excluded);
+  const supabase = (await migrations("supabase/migrations")).filter(name => !productionMigrations.has(name));
   const baseline = supabase.filter(name => name < firstFeatureMigration);
   const feature = supabase.filter(name => name >= firstFeatureMigration);
   const phaseOne = feature.filter(name => name < firstEnhancementMigration);
