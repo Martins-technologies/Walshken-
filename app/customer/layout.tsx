@@ -1,5 +1,6 @@
 import { clientPortalEnabled } from "@/lib/walshken/client-feature";
 import { PublicShell } from "@/components/walshken/public-shell";
+import "@/components/walshken/client-portal.css";
 import type { Metadata } from "next";
 import type { ReactNode } from "react";
 

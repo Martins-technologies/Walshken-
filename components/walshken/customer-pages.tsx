@@ -6,7 +6,6 @@ import { workspaceDatabase } from "@/lib/walshken/database";
 import { customerFor, customerToken } from "@/lib/walshken/customer";
 import { clientPortalEnabled } from "@/lib/walshken/client-feature";
 import { Brand, Icon } from "./brand";
-import "./client-portal.css";
 import { CustomerForm } from "./customer-form";
 import { ClientAccess } from "./client-access";
 

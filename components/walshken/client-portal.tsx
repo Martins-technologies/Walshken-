@@ -88,7 +88,7 @@ function NewCase({done,cancel}:{done:(id:string)=>void;cancel:()=>void}){
 }
 
 export function ClientPortal({section,person,initialCase,appointmentId}:{section:ClientSection;person:{name:string;email:string};initialCase?:string;appointmentId?:string}){
-  const [status,setStatus]=useState<Status>(),[cases,setCases]=useState<ClientCase[]>(),[details,setDetails]=useState<CaseDetails>(),[alerts,setAlerts]=useState<Alert[]>([]);
+  const [status,setStatus]=useState<Status>(),[cases,setCases]=useState<ClientCase[]>(),[details,setDetails]=useState<CaseDetails>(),[alerts,setAlerts]=useState<Alert[]>();
   const [finance,setFinance]=useState<Finance>(),[documents,setDocuments]=useState<{caseId:string;items:UploadedDocument[]}>();
   const [selected,setSelected]=useState(initialCase??""),[error,setError]=useState(""),[listError,setListError]=useState(""),[caseError,setCaseError]=useState("");
   const [mobile,setMobile]=useState(false),[revision,reload]=useState(0),[newCase,setNewCase]=useState(false),[masked,setMasked]=useState(false);
@@ -232,7 +232,7 @@ export function ClientPortal({section,person,initialCase,appointmentId}:{section
   function choose(id:string){setSelected(id);window.history.replaceState(null,"",caseLink(section,id));}
   const navItem=sectionItem(section);
   const active=details?.case.id===selectedCase?details:undefined;
-  const unread=alerts.filter(item=>!item.readAt).length;
+  const unread=alerts?.filter(item=>!item.readAt).length??0;
   const isOverview=section==="overview";
   const initials=person.name.trim().split(/\s+/).slice(0,2).map(value=>value[0]).join("").toUpperCase()||"W";
   const heading=isOverview?t("welcome",{name:person.name.trim().split(/\s+/)[0]}):t(navItem[0]);
@@ -316,12 +316,12 @@ export function ClientPortal({section,person,initialCase,appointmentId}:{section
         const item=sectionItem(key);
         return <Link key={key} href={caseLink(key,selectedCase)}><span className="client-symbol"><Icon name={item[2]} size={18}/></span><strong>{t(item[0])}</strong><Icon name="right" size={16}/></Link>;
       })}</section>
-      <ClientJourney caseId={selectedCase} mode="overview" locale={language.locale}/>{selectedCase&&<ClientAppointmentSummary caseId={selectedCase}/>}<div className="client-overview-grid"><section className="client-card">
+      {cases&&<><ClientJourney caseId={selectedCase} mode="overview" locale={language.locale}/>{selectedCase&&<ClientAppointmentSummary caseId={selectedCase}/>}<div className="client-overview-grid"><section className="client-card">
         <div className="client-card-heading"><div><h2>{t("caseOverview")}</h2><p>Your latest application activity.</p></div><Link href="/customer/cases" className="client-text">My cases <Icon name="right" size={16}/></Link></div>
-        {cases?.length?<ul className="client-list">{cases.slice(0,4).map(item=><li key={item.id}><div><Link href={caseLink("cases",item.id)}><strong>{item.title}</strong></Link><p>{item.reference} · {countryName(item.country)}</p></div><CaseBadge status={item.client_status}/></li>)}</ul>:<ClientEmpty icon="project" title="No cases yet"/>}
+        {cases.length>0?<ul className="client-list">{cases.slice(0,4).map(item=><li key={item.id}><div><Link href={caseLink("cases",item.id)}><strong>{item.title}</strong></Link><p>{item.reference} · {countryName(item.country)}</p></div><CaseBadge status={item.client_status}/></li>)}</ul>:<ClientEmpty icon="project" title="No cases yet"/>}
         {active&&<Representative item={active.case}/>}
       </section><section className="client-card"><div className="client-card-heading"><div><h2>{t("recentNotifications")}</h2><p>Updates that may need your attention.</p></div></div>
-      {alerts.length?<ul className="client-list">{alerts.slice(0,4).map(item=><li key={item.id}><div><Link href={item.href}><strong>{item.title}</strong></Link><p>{item.body}</p></div></li>)}</ul>:<ClientEmpty title={t("noUpdates")} icon="bell"/>}
+      {alerts?.length?<ul className="client-list">{alerts.slice(0,4).map(item=><li key={item.id}><div><Link href={item.href}><strong>{item.title}</strong></Link><p>{item.body}</p></div></li>)}</ul>:alerts&&<ClientEmpty title={t("noUpdates")} icon="bell"/>}
       <Link href="/customer/notifications" className="client-text">{t("allNotifications")} <Icon name="right" size={16}/></Link>
       </section></div>{active&&<CaseRequests details={active}/>}
       {(finance||documents?.caseId===selectedCase)&&<div className="client-overview-grid">
@@ -331,6 +331,7 @@ export function ClientPortal({section,person,initialCase,appointmentId}:{section
         {finance.balances.length>0&&<ul className="client-list">{finance.balances.map(item=><li key={item.currency}><strong>{new Intl.NumberFormat(undefined,{style:"currency",currency:item.currency,currencyDisplay:"code"}).format(Number(item.amount_minor)/100)}</strong></li>)}</ul>}
         <Link className="client-text" href="/customer/agreements">{finance.pendingAgreements} awaiting signature <Icon name="right" size={16}/></Link></section>}
       </div>}
+      </>}
       </>}
       </div>{masked&&<div className="client-mask"><div role="region" aria-label="Private view"><span className="client-symbol"><Icon name="lock"/></span><h2>Private view hidden</h2><p>Continue to view your sensitive information.</p>{privacyError&&<p className="client-alert" role="alert">{privacyError}</p>}<button className="btn btn-blue" disabled={checkingPrivacy} onClick={()=>void reveal()}>{checkingPrivacy?"Checking session…":"Continue"}</button></div></div>}</>}
     </main></div>
