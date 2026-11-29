@@ -1,21 +1,20 @@
 "use client";
 
-import Link from "next/link";
 import { useEffect, useId, useState, type FormEvent } from "react";
 import { browserAppointmentZone, formatAppointmentTime } from "@/lib/walshken/client-appointment-time";
-import { Icon } from "./brand";
 import { clientRequest } from "./client-access";
 import { ClientEmpty } from "./client-ui";
+import { ClientAppointmentCard, ClientAppointmentExperience } from "./client-appointment-experience";
 import styles from "./client-appointments.module.css";
 
-type Schedule = {
+export type Schedule = {
   appointments:Appointment[]; slots:Slot[]; representative:string|null; canSchedule:boolean; canManageAvailability:boolean;
 };
-type Appointment = {
+export type Appointment = {
   id:string; representative:string; startsAt:string; endsAt:string; timeZone:string; mode:"Audio"|"Video";
   status:"Booked"|"Past"|"Cancelled"|"Completed"; revision:number; canChange:boolean; canComplete:boolean; canJoin:boolean;
 };
-type Slot = {
+export type Slot = {
   id:string; startsAt:string; endsAt:string; timeZone:string; mode:"Audio"|"Video"; occupied:boolean;
 };
 type Audience = "client"|"staff";
@@ -63,18 +62,8 @@ function ZoneInput({value,onChange,required=false,name}:{value:string;onChange:(
 }
 
 export function ClientAppointmentSummary({caseId}:{caseId:string}) {
-  const {data,error}=useSchedule("client",caseId,true);
-  const [zone,setZone]=useState("UTC");
-  useEffect(()=>setZone(browserAppointmentZone()),[]);
-  const upcoming=data?.appointments[0];
-  return <section className="client-card" aria-label="Next appointment"><div className="client-card-heading"><div>
-    <h2>Appointments</h2><p>Your next consultation.</p>
-  </div><Link className="client-text" href={portal(caseId,upcoming?.id)}>Schedule <Icon name="right" size={16}/></Link></div>
-    {error ? <p className="client-small">Appointments could not be loaded. Open the schedule to retry.</p>
-      : upcoming ? <div className="client-representative"><span className="client-symbol"><Icon name="calendar"/></span>
-        <div><strong>{formatAppointmentTime(upcoming.startsAt,upcoming.endsAt,zone)}</strong><span>{upcoming.representative} · {upcoming.mode} · {zone}</span></div>
-      </div> : data ? <p className="client-small">You have no upcoming appointments.</p> : <p role="status" className="client-loading">Loading…</p>}
-  </section>;
+  const {data,error,refresh}=useSchedule("client",caseId,true);
+  return <ClientAppointmentCard data={data} error={error} refresh={refresh} href={portal(caseId,data?.appointments[0]?.id)}/>;
 }
 
 function SchedulePanel({audience,caseId,appointmentId}:{audience:Audience;caseId:string;appointmentId?:string}) {
@@ -188,8 +177,9 @@ function SchedulePanel({audience,caseId,appointmentId}:{audience:Audience;caseId
   </div>;
 }
 
-export function ClientAppointments({caseId,appointmentId}:{caseId:string;appointmentId?:string}) {
-  return <SchedulePanel key={caseId} audience="client" caseId={caseId} appointmentId={appointmentId}/>;
+export function ClientAppointments({caseId,appointmentId,masked=false}:{caseId:string;appointmentId?:string;masked?:boolean}) {
+  const {data,error,refresh}=useSchedule("client",caseId);
+  return <ClientAppointmentExperience key={caseId} caseId={caseId} appointmentId={appointmentId} data={data} loadError={error} refresh={refresh} masked={masked}/>;
 }
 
 export function StaffClientAppointments({caseId}:{caseId:string}) {

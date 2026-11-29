@@ -24,7 +24,7 @@ function EntrySummary({item}:{item:Entry}){
 }
 function EntryDetails({entry,replies}:{entry:Entry;replies:Reply[]}){
   return <article className={styles.feedbackDetail}>
-    <header><div><h3>{entry.title}</h3><p>{entry.kind}{entry.reference?" · "+entry.reference:""}</p></div><span className={styles.badge}>{entry.status}</span></header>
+    <header><div><h3>{entry.title}</h3><p>{entry.kind}{entry.reference?" · "+entry.reference:""}</p></div><span className={styles.badge} data-status={entry.status}>{entry.status}</span></header>
     <p>{entry.body}</p>
     <small>{communicationDate(entry.created_at)}{entry.rating!==null?" · "+entry.rating+" of 5":""}</small>
     {replies.length>0&&<ul className={styles.replyHistory}>
@@ -36,10 +36,13 @@ function EntryDetails({entry,replies}:{entry:Entry;replies:Reply[]}){
 export function ClientFeedback({caseId,cases:initialCases=[]}:{caseId?:string;cases?:readonly {id:string;title:string}[]}){
   const [view,setView]=useState<ClientFeedbackView|null>(null),[kind,setKind]=useState<Kind>("Support request");
   const [active,setActive]=useState(""),[error,setError]=useState(""),[notice,setNotice]=useState(""),[busy,setBusy]=useState(false);
+  const [historyError,setHistoryError]=useState(""),[loadingHistory,setLoadingHistory]=useState(true);
   const nonce=useRef<string|null>(null);
   const refresh=useCallback(async(signal?:AbortSignal)=>{
-    try{const result=await communicationRequest<ClientFeedbackView>(clientRoute,undefined,signal);if(!signal?.aborted){setView(result);setError("");}}
-    catch(reason){if(!signal?.aborted)setError((reason as Error).message);}
+    setLoadingHistory(true);
+    try{const result=await communicationRequest<ClientFeedbackView>(clientRoute,undefined,signal);if(!signal?.aborted){setView(result);setHistoryError("");}}
+    catch(reason){if(!signal?.aborted)setHistoryError((reason as Error).message);}
+    finally{if(!signal?.aborted)setLoadingHistory(false);}
   },[]);
   useEffect(()=>{
     const controller=new AbortController();
@@ -62,38 +65,44 @@ export function ClientFeedback({caseId,cases:initialCases=[]}:{caseId?:string;ca
   const entry=view?.entries.find(item=>item.id===active),needsRating=kind!=="Support request"&&kind!=="Complaint";
   const cases=(view?.cases??initialCases as Case[]).filter(item=>kind!=="Case closure feedback"||["Complete","Closed"].includes(item.client_status??""));
   const missingContext=kind==="Consultation feedback"&&!view?.consultations.length || kind==="Case closure feedback"&&!cases.length;
-  return <div className={styles.feedbackLayout}>
-    <section className={styles.panel}>
-      <header className={styles.heading}><Icon name="message" size={20}/><div><h2>Support & feedback</h2><p>Request help, raise a concern or tell us about your experience.</p></div></header>
-      <form className={styles.form} method="post" onSubmit={submit} onChange={()=>{nonce.current=null;}}>
-        <label>Type<select value={kind} onChange={event=>setKind(event.target.value as Kind)} disabled={busy}>{kinds.map(option=><option key={option}>{option}</option>)}</select></label>
-        {kind==="Consultation feedback"?<label>Completed consultation
-          <select name="appointment" required disabled={busy||!view?.consultations.length} defaultValue="">
-            <option value="" disabled>{view?.consultations.length?"Choose your appointment":"No consultation awaiting feedback"}</option>
-            {view?.consultations.map(item=><option value={item.id} key={item.id}>{item.title} · {communicationDate(item.starts_at)}</option>)}
-          </select>
-        </label>:<label>{kind==="Case closure feedback"?"Completed or closed case":"Related case (optional)"}
-          <select name="case" required={kind==="Case closure feedback"} key={kind} disabled={busy} defaultValue={cases.some(item=>item.id===caseId)?caseId:""}>
-            <option value="">{kind==="Case closure feedback"?"Choose a case":"No case selected"}</option>
-            {cases.map(item=><option key={item.id} value={item.id}>{item.title}</option>)}
-          </select>
-        </label>}
+  return <div className={`${styles.feedbackLayout} ${styles.clientFeedbackLayout}`}>
+    <section className={styles.panel} aria-labelledby="client-feedback-form">
+      <header className={styles.heading}><span className={styles.feedbackIcon}><Icon name="message" size={19}/></span><div><h2 id="client-feedback-form">Send a request</h2><p>Ask for help, raise a concern or tell us about your experience.</p></div></header>
+      <form className={styles.form} method="post" aria-busy={busy} onSubmit={submit} onChange={()=>{nonce.current=null;}}>
+        <div className={styles.feedbackFields}>
+          <label>Request type<select value={kind} onChange={event=>setKind(event.target.value as Kind)} disabled={busy}>{kinds.map(option=><option key={option}>{option}</option>)}</select></label>
+          {kind==="Consultation feedback"?<label>Completed consultation
+            <select name="appointment" required disabled={busy||!view?.consultations.length} defaultValue="">
+              <option value="" disabled>{view?.consultations.length?"Choose your appointment":"No eligible consultations"}</option>
+              {view?.consultations.map(item=><option value={item.id} key={item.id}>{item.title} · {communicationDate(item.starts_at)}</option>)}
+            </select>
+          </label>:<label>{kind==="Case closure feedback"?"Completed or closed case":<span>Related case <small>Optional</small></span>}
+            <select name="case" required={kind==="Case closure feedback"} key={kind} disabled={busy} defaultValue={cases.some(item=>item.id===caseId)?caseId:""}>
+              <option value="">{kind==="Case closure feedback"?"Choose a case":"No case selected"}</option>
+              {cases.map(item=><option key={item.id} value={item.id}>{item.title}</option>)}
+            </select>
+          </label>}
+        </div>
+        {missingContext&&!loadingHistory&&!historyError&&<p className={styles.feedbackHint}><Icon name="help" size={16}/>{kind==="Consultation feedback"?"You can leave this feedback after a consultation is complete.":"Case closure feedback needs a completed or closed case."}</p>}
         {needsRating&&<label>Rating<select name="rating" required disabled={busy} defaultValue="">
           <option value="" disabled>Choose a rating</option><option value="5">5 — Excellent</option><option value="4">4 — Good</option>
           <option value="3">3 — Fair</option><option value="2">2 — Poor</option><option value="1">1 — Very poor</option>
         </select></label>}
-        <label>Subject<input name="title" minLength={3} maxLength={140} required disabled={busy}/></label>
-        <label>Details<textarea name="body" minLength={3} maxLength={4000} rows={4} required disabled={busy}/></label>
+        <label>Subject<input name="title" minLength={3} maxLength={140} required disabled={busy} placeholder="Summarize your request"/></label>
+        <label>Details<textarea name="body" minLength={3} maxLength={4000} rows={4} required disabled={busy} placeholder="Tell us what happened and how we can help"/></label>
         {error&&<p className={styles.error} role="alert">{error}</p>}
         {notice&&<p className={styles.success} role="status">{notice}</p>}
-        <footer><button type="submit" className="btn btn-blue btn-small" disabled={busy||missingContext}>{busy?"Submitting…":"Send to Walshken"}</button></footer>
+        <footer><button type="submit" className="btn btn-blue btn-small" disabled={busy||missingContext}>{busy?"Submitting…":"Send to Walshken"}<Icon name="right" size={16}/></button></footer>
       </form>
     </section>
-    <section className={styles.panel}>
-      <header className={styles.heading}><Icon name="file" size={20}/><div><h2>Your submissions</h2><p>Review progress and any replies from the support team.</p></div></header>
-      {!view&&!error?<p className={styles.empty} role="status">Loading your history…</p>:!view?.entries.length?<p className={styles.empty}>No submissions yet.</p>:<ul className={styles.inbox}>
+    <section className={styles.panel} aria-labelledby="client-feedback-history" aria-busy={loadingHistory}>
+      <header className={styles.heading}><span className={styles.feedbackIcon}><Icon name="history" size={19}/></span><div><h2 id="client-feedback-history">Your submissions</h2><p>Track requests and read replies from the support team.</p></div></header>
+      {historyError&&<div className={styles.feedbackLoadError}><p className={styles.error} role="alert">We couldn’t load your submission history. {historyError}</p><button type="button" className="btn btn-outline btn-small" disabled={loadingHistory} onClick={()=>void refresh()}>{loadingHistory?"Retrying…":"Retry history"}</button></div>}
+      {!view&&loadingHistory&&<p className={styles.empty} role="status">Loading your history…</p>}
+      {view&&!view.entries.length&&!historyError&&<div className={styles.feedbackEmpty}><Icon name="file" size={22}/><div><strong>No submissions yet</strong><p>Requests and feedback you send will appear here.</p></div></div>}
+      {!!view?.entries.length&&<ul className={styles.inbox}>
         {view.entries.map(item=><li key={item.id}><button type="button" aria-pressed={item.id===active} onClick={()=>setActive(item.id===active?"":item.id)}>
-          <span><EntrySummary item={item}/></span><small>{item.status}</small>
+          <span><EntrySummary item={item}/></span><small className={styles.badge} data-status={item.status}>{item.status}</small>
         </button></li>)}
       </ul>}
       {entry&&<EntryDetails entry={entry} replies={view?.replies.filter(reply=>reply.submission_id===entry.id)??[]}/>}

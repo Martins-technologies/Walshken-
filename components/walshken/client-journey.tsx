@@ -1,11 +1,12 @@
 "use client";
 
 import Link from "next/link";
-import {useCallback,useEffect,useState,type FormEvent,type ReactNode} from "react";
+import {useCallback,useEffect,useId,useState,type FormEvent,type ReactNode} from "react";
 import {countries} from "@/lib/walshken/catalog";
 import {translateClient,type ClientLocale} from "@/lib/walshken/client-locales";
 import {clientRequest} from "./client-access";
-import {ClientEmpty,dateLabel} from "./client-ui";
+import {Icon} from "./brand";
+import {dateLabel} from "./client-ui";
 import styles from "./client-journey.module.css";
 
 type Milestone = {id:string;stage_title:string;state:string;details:string;next_action:string;event_on:string|null;decided_at:string|null};
@@ -25,6 +26,9 @@ type Save = (action:string,values:Record<string,unknown>, recordCase?:string)=>P
 
 const actionLabels:Record<ActionKind,string> = {
   confirmation:"Confirmation",profile:"Profile",documents:"Documents",agreements:"Agreements",payments:"Payments",appointments:"Appointments",
+};
+const actionIcons:Record<ActionKind,string> = {
+  confirmation:"check",profile:"user",documents:"file",agreements:"list",payments:"wallet",appointments:"calendar",
 };
 const taskStates = ["Open","In progress","Completed","Cancelled"];
 const relationshipLabels = ["Spouse","Partner","Child","Parent","Other dependant"];
@@ -70,6 +74,22 @@ function Message({error,info}:{error:string;info:string}){
 function Panel({title,description,children}:{title:string;description?:string;children:ReactNode}){
   return <section className={styles.panel}><header><h2>{title}</h2>{description&&<p>{description}</p>}</header>{children}</section>;
 }
+function ClientPanel({title,description,icon,children}:{title:string;description?:string;icon:string;children:ReactNode}){
+  const heading=useId();
+  return <section className={styles.clientPanel} aria-labelledby={heading}>
+    <header className={styles.clientPanelHeader}>
+      <span className={styles.clientPanelIcon}><Icon name={icon} size={19}/></span>
+      <div><h2 id={heading}>{title}</h2>{description&&<p>{description}</p>}</div>
+    </header>
+    {children}
+  </section>;
+}
+function ClientJourneyEmpty({icon,title,children}:{icon:string;title:string;children:ReactNode}){
+  return <div className={styles.clientJourneyEmpty}>
+    <span className={styles.clientRowIcon}><Icon name={icon} size={18}/></span>
+    <div><strong>{title}</strong><p>{children}</p></div>
+  </div>;
+}
 function statusClass(state:string){
   if(state==="Complete"||state==="Completed"||state==="Published")return styles.complete;
   if(state==="Returned"||state==="Cancelled")return styles.cancelled;
@@ -79,33 +99,47 @@ function Timeline({milestones,locale}:{milestones:Milestone[];locale:ClientLocal
   const next=milestones.find(item=>item.state==="In progress"&&item.next_action)
     ??milestones.find(item=>item.state!=="Complete"&&item.next_action)
     ??[...milestones].reverse().find(item=>item.next_action);
-  return <Panel title={translateClient(locale,"journey")} description="Milestones approved by your case team.">
-    {next&&<div className={styles.next}><strong>Next required action</strong><p>{next.next_action}</p></div>}
-    {milestones.length===0?<ClientEmpty title="No milestones published yet" icon="project"><p>Your case team will publish dates and updates here.</p></ClientEmpty>
-      :<ol className={styles.timeline}>{milestones.map(item=><li key={item.id}>
-        <span className={styles.dot} aria-hidden="true" />
-        <div className={styles.linehead}><strong>{item.stage_title}</strong><span className={statusClass(item.state)}>{item.state}</span></div>
-        {item.event_on&&<time dateTime={item.event_on}>{dateLabel(item.event_on)}</time>}
-        <p>{item.details}</p>
-        {item.next_action&&item.id!==next?.id&&<p><strong>Next action </strong>{item.next_action}</p>}
-      </li>)}</ol>}
-  </Panel>;
+  return <ClientPanel title={translateClient(locale,"journey")} icon="immigration" description="Updates approved by your case team.">
+    {next&&<div className={styles.clientNext}>
+      <Icon name="right" size={16}/><div><strong>Next required action</strong><p>{next.next_action}</p></div>
+    </div>}
+    {milestones.length===0?<ClientJourneyEmpty title="No milestones published yet" icon="project">Your case team will share dates and updates here.</ClientJourneyEmpty>
+      :<ol className={styles.clientTimeline}>{milestones.map(item=>{
+        const state=item.state==="Complete"?"complete":item.state==="In progress"?"current":"upcoming";
+        return <li key={item.id} data-stage-state={state}>
+          <span className={styles.clientTimelineMarker} aria-hidden="true">{state!=="upcoming"&&<Icon name={state==="complete"?"tick":"dot"} size={13}/>}</span>
+          <article className={styles.clientTimelineContent}>
+            <header className={styles.clientTimelineHeader}>
+              <h3>{item.stage_title}</h3><span className={styles.clientStageStatus}>{item.state}</span>
+            </header>
+            {item.event_on&&<time dateTime={item.event_on}>{dateLabel(item.event_on)}</time>}
+            <p>{item.details}</p>
+            {item.next_action&&item.id!==next?.id&&<p className={styles.clientFollowUp}><strong>Next action </strong>{item.next_action}</p>}
+          </article>
+        </li>;
+      })}</ol>}
+  </ClientPanel>;
 }
 function actionPath(action:Action){
   const args=action.caseId?"?case="+encodeURIComponent(action.caseId):"";
   return "/customer/"+action.kind+args;
 }
 function NextSteps({actions,busy,save,locale}:{actions:Action[];busy:boolean;save:Save;locale:ClientLocale}){
-  return <Panel title={translateClient(locale,"actions")}>
-    {actions.length===0?<ClientEmpty title="You’re up to date" icon="check"><p>New requests, payments and tasks will appear here.</p></ClientEmpty>
-      :<ul className={styles.rows}>{actions.map(item=><li key={item.id}>
-        <div><strong>{item.title}</strong>{item.details&&<p>{item.details}</p>}
-          {(item.reference||item.dueOn)&&<small>{[item.reference,item.dueOn?"Due "+dateLabel(item.dueOn):null].filter(Boolean).join(" · ")}</small>}</div>
+  return <ClientPanel title={translateClient(locale,"actions")} icon="list">
+    {actions.length===0?<ClientJourneyEmpty title={translateClient(locale,"noUpdates")} icon="success">New requests, payments and tasks will appear here.</ClientJourneyEmpty>
+      :<ul className={styles.clientActionRows}>{actions.map(item=><li key={item.id}>
+        <span className={styles.clientRowIcon}><Icon name={actionIcons[item.kind]} size={18}/></span>
+        <div className={styles.clientActionDetails}><strong>{item.title}</strong>{item.details&&<p>{item.details}</p>}
+          {(item.reference||item.dueOn)&&<div className={styles.clientActionMetadata}>
+            {item.reference&&<span>{item.reference}</span>}
+            {item.dueOn&&<time dateTime={item.dueOn}><Icon name="calendar" size={13}/>Due {dateLabel(item.dueOn)}</time>}
+          </div>}
+        </div>
         {item.kind==="confirmation"
-          ?<button type="button" className="btn btn-outline btn-small" disabled={busy} onClick={()=>void save("task-complete",{task:item.id,revision:item.revision},item.caseId)}>Mark complete</button>
-          :<Link className="btn btn-outline btn-small" href={actionPath(item)}>Open {actionLabels[item.kind].toLowerCase()}</Link>}
+          ?<button type="button" className={styles.clientActionLink} disabled={busy} onClick={()=>void save("task-complete",{task:item.id,revision:item.revision},item.caseId)}>Mark complete <Icon name="tick" size={15}/></button>
+          :<Link className={styles.clientActionLink} href={actionPath(item)}>Open {actionLabels[item.kind].toLowerCase()} <Icon name="right" size={15}/></Link>}
       </li>)}</ul>}
-  </Panel>;
+  </ClientPanel>;
 }
 
 function JourneyForm({action,busy,save,submitLabel,values,makeValues,onDone,children}:{action:string;busy:boolean;save:Save;submitLabel:string;values?:Record<string,unknown>;
@@ -149,11 +183,22 @@ function FamilyPanel({data,save,busy,setError,url,staff=false,caseId}:{data:Fami
     }catch(error){setError((error as Error).message);}
     finally{setLoading("");}
   }
-  return <Panel title="Family and dependants" description="Manage family members included in this case and link their supporting documents.">
-    {data.dependants.length===0&&<p className={styles.empty}>No family members have been added.</p>}
-    <div className={styles.family}>{data.dependants.map(member=>{
+  const title="Family and dependants", description="Manage family members included in this case and link their supporting documents.";
+  const content=<>
+    {data.dependants.length===0&&(staff?<p className={styles.empty}>No family members have been added.</p>
+      :<ClientJourneyEmpty icon="users" title="No family members added">Use this section if a family member is included in your application.</ClientJourneyEmpty>)}
+    <div className={staff?undefined:styles.clientFamily}>{data.dependants.map(member=>{
       const choices=data.availableDocuments.filter(doc=>!member.documents.some(link=>link.id===doc.id));
-      return <details key={member.id} className={styles.detail}><summary><strong>{member.name}</strong><small>{member.relationship} · {member.hasPassport?"Passport on file":"Passport not entered"}</small></summary>
+      return <details key={member.id} className={`${styles.detail}${staff?"":` ${styles.clientFamilyMember}`}`}>
+        {staff?<summary><strong>{member.name}</strong><small>{member.relationship} · {member.hasPassport?"Passport on file":"Passport not entered"}</small></summary>
+          :<summary>
+            <span className={styles.clientRowIcon}><Icon name="user" size={18}/></span>
+            <span className={styles.clientFamilyIdentity}><strong>{member.name}</strong><small>{member.relationship}</small></span>
+            <span className={styles.clientPassport} data-on-file={member.hasPassport}>
+              {member.hasPassport&&<Icon name="lock" size={13}/>} {member.hasPassport?"Passport on file":"Passport not entered"}
+            </span>
+            <Icon name="down" size={17} className={styles.clientChevron}/>
+          </summary>}
         <div className={styles.inner}><button type="button" className="btn btn-outline btn-small" disabled={busy||Boolean(loading)} onClick={()=>void open(member.id)}>{loading===member.id?"Opening…":"View or edit private details"}</button>
           {editor&&editor!=="new"&&editor.id===member.id&&<>
             <JourneyForm action="family-edit" busy={busy} save={save} submitLabel="Save family details" onDone={()=>setEditor(null)} values={{dependant:member.id,revision:editor.revision}}>
@@ -181,18 +226,30 @@ function FamilyPanel({data,save,busy,setError,url,staff=false,caseId}:{data:Fami
     {editor==="new"?<div className={styles.inner}>
       <JourneyForm action="family-add" busy={busy} save={save} submitLabel="Add family member" onDone={()=>setEditor(null)}><FamilyFields/></JourneyForm>
       <button type="button" className="btn btn-outline btn-small" onClick={()=>setEditor(null)}>Cancel</button>
-    </div>:<button type="button" className="btn btn-outline btn-small" onClick={()=>setEditor("new")}>Add family member</button>}
-  </Panel>;
+    </div>:<button type="button" className={`btn btn-outline btn-small${staff?"":` ${styles.clientFamilyAdd}`}`} onClick={()=>setEditor("new")}>
+      {!staff&&<Icon name="plus" size={16}/>} Add family member
+    </button>}
+  </>;
+  return staff?<Panel title={title} description={description}>{content}</Panel>
+    :<ClientPanel title={title} description={description} icon="users">{content}</ClientPanel>;
 }
 
-export function ClientJourney({caseId,mode,locale="en"}:{caseId?:string;mode?:"overview";locale?:ClientLocale}){
+type ClientJourneyProps={caseId?:string;mode?:"overview";locale?:ClientLocale};
+
+export function ClientJourney(props:ClientJourneyProps){
+  return <ClientJourneyContent key={`${props.mode??"case"}:${props.caseId??""}`} {...props}/>;
+}
+
+function ClientJourneyContent({caseId,mode,locale="en"}:ClientJourneyProps){
   const journey=useJourney<Journey>(caseId,mode);
-  return <div className={styles.stack} aria-busy={!journey.data&&!journey.error}>
+  return <div className={styles.clientStack} aria-busy={!journey.data&&!journey.error}>
     <Message error={journey.error} info={journey.info}/>
-    {!journey.data?(journey.error?<button type="button" className="btn btn-outline btn-small" onClick={journey.refresh}>Retry case journey</button>
-      :<p className={styles.empty} role="status">Loading your case journey…</p>):<>
-      <NextSteps actions={journey.data.actions} save={journey.save} busy={journey.busy} locale={locale}/>
-      {caseId&&<Timeline milestones={journey.data.milestones} locale={locale}/>}
+    {!journey.data?(journey.error?<button type="button" className={styles.clientActionLink} onClick={journey.refresh}>Retry case journey <Icon name="right" size={15}/></button>
+      :<div className={styles.clientLoading} role="status"><span>Loading your case journey…</span><i aria-hidden="true"/><i aria-hidden="true"/></div>):<>
+      <div className={`${styles.clientPanels}${mode==="overview"&&caseId?` ${styles.clientDashboardPanels}`:""}`}>
+        <NextSteps actions={journey.data.actions} save={journey.save} busy={journey.busy} locale={locale}/>
+        {caseId&&<Timeline milestones={journey.data.milestones} locale={locale}/>}
+      </div>
       {caseId&&journey.data.family&&<FamilyPanel key={caseId} data={journey.data.family} save={journey.save} busy={journey.busy} setError={journey.setError} url={journey.url} caseId={caseId}/>}
     </>}
   </div>;

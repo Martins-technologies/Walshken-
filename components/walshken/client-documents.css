@@ -4,6 +4,7 @@
   min-width: 0;
   color: #172642;
 }
+.client-doc-records { display: contents; }
 .client-doc-card {
   display: grid;
   gap: 16px;
@@ -222,4 +223,223 @@
 }
 @media print {
   .client-secure-doc, .client-doc-mask { display: none !important; }
+}
+
+.client-shell {
+  --doc-ink: #162a40;
+  --doc-navy: #11243a;
+  --doc-secondary: #526474;
+  --doc-brass: #9b794c;
+  --doc-rule: #e2e7ec;
+  --doc-paper: #f8f7f3;
+  --doc-serif: Georgia, "Times New Roman", serif;
+}
+
+.client-shell .client-doc-shell:not(.client-doc-staff) {
+  color: var(--doc-ink);
+  display: grid;
+  gap: clamp(14px, 2.3vw, 24px);
+}
+.client-shell .client-doc-records { display: grid; min-width: 0; gap: clamp(14px, 2.3vw, 24px); }
+
+.client-shell .client-doc-card {
+  padding: clamp(17px, 2.35vw, 28px);
+  border: 1px solid var(--doc-rule);
+  border-radius: 13px;
+  gap: 19px;
+  align-content: start;
+}
+.client-shell .client-doc-card > header { align-items: center; }
+.client-shell .client-doc-card > header > .icon-tile,
+.client-shell .client-doc-reader-icon,
+.client-shell .client-doc-file-icon {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 39px;
+  height: 39px;
+  color: #715632;
+  border-radius: 9px;
+  background: #f5efe4;
+}
+.client-shell .client-doc-card h3,
+.client-shell :is(.client-doc-reader,.client-scan-dialog,.client-doc-dialog) h2 {
+  color: var(--doc-navy);
+  font-family: var(--doc-serif);
+  font-size: clamp(21px, 2.25vw, 29px);
+  line-height: 1.13;
+  letter-spacing: -.035em;
+  font-weight: 400;
+}
+.client-shell .client-doc-card header p,
+.client-shell .client-doc-dialog header p,
+.client-shell .client-doc-empty p {
+  color: var(--doc-secondary);
+  font-size: .84rem;
+  line-height: 1.55;
+}
+.client-shell .client-doc-upload { scroll-margin-block-start: 86px; }
+.client-shell .client-doc-upload form { gap: 19px; }
+.client-shell .client-doc-drop {
+  padding: clamp(15px, 3.4vw, 26px) 14px;
+  gap: 10px;
+  border: 1px dashed #b8a489;
+  border-radius: 10px;
+  background: #faf8f3;
+  transition: background-color .15s ease, border-color .15s ease;
+}
+.client-shell .client-doc-drop:is(:focus-within,.drag-over) { background: #f4eee3; border-color: #876838; }
+.client-shell .client-doc-drop > .icon-tile { color: #775934; background: #f0e7d7; }
+.client-shell .client-doc-drop .client-doc-drop-caption { display: grid; gap: 3px; }
+.client-shell .client-doc-drop-caption strong { color: var(--doc-navy); font-weight: 700; }
+.client-shell .client-doc-drop-caption p { color: var(--doc-secondary); font-size: .8rem; margin: 0; }
+.client-shell .client-doc-drop .client-doc-drop-actions { gap: 8px; justify-content: center; padding-top: 4px; }
+
+.client-shell :is(.client-doc-shell,.client-doc-dialog) .btn-outline {
+  background: #fff;
+  color: var(--doc-navy);
+  border-color: #cfd8de;
+  box-shadow: none;
+}
+.client-shell :is(.client-doc-shell,.client-doc-dialog) .btn-outline:hover:not(:disabled) { background: #f0f3f4; border-color: #a5b3bc; }
+.client-shell :is(.client-doc-shell,.client-doc-dialog) .btn-blue { background: var(--doc-navy); color: #fff; border-color: var(--doc-navy); box-shadow: none; }
+.client-shell :is(.client-doc-shell,.client-doc-dialog) .btn-blue:hover:not(:disabled) { background: #253c52; border-color: #253c52; }
+.client-shell :is(.client-doc-shell,.client-doc-dialog) .btn:disabled { cursor: not-allowed; background: #eef1f3; color: #596675; border-color: var(--doc-rule); opacity: 1; }
+.client-shell :is(.client-doc-shell,.client-doc-dialog) :focus-visible { outline: 2px solid #876838; outline-offset: 3px; }
+.client-shell :is(.client-doc-upload-fields,.client-doc-expiry-input,.client-doc-decision,.client-scan-dialog footer) :is(select,textarea,input):not([type=checkbox]) {
+  min-width: 0;
+  min-height: 44px;
+  background: #fff;
+  border: 1px solid #cfd8de;
+  border-radius: 8px;
+  color: var(--doc-ink);
+  box-shadow: none;
+  font-family: inherit;
+  font-weight: 500;
+}
+.client-shell :is(.client-doc-upload-fields,.client-doc-expiry-input,.client-doc-decision) :is(select,textarea,input):disabled {
+  color: var(--doc-secondary);
+  background: #f1f3f4;
+}
+.client-shell .client-doc-upload-fields textarea { min-height: 76px; resize: vertical; }
+.client-shell :is(.client-doc-upload-fields,.client-doc-expiry-input) label,
+.client-shell label.client-doc-expiry-input { align-content: start; }
+.client-shell :is(.client-doc-upload-fields,.client-doc-expiry-input) label small,
+.client-shell label.client-doc-expiry-input small { font-size: .72rem; font-weight: 500; color: var(--doc-secondary); }
+.client-shell .client-doc-upload-fields label > span,
+.client-shell label.client-doc-expiry-input > span { color: var(--doc-ink); font-weight: 650; }
+.client-shell :is(.client-doc-upload-fields,.client-doc-expiry-input) span small { margin-inline-start: 5px; }
+
+.client-shell .client-doc-intake-actions { display: flex; flex-wrap: wrap; gap: 10px 15px; align-items: center; }
+.client-shell .client-doc-intake-actions small { color: var(--doc-secondary); }
+.client-shell .client-doc-queue {
+  padding: 0 12px;
+  border: 1px solid var(--doc-rule);
+  border-radius: 10px;
+  background: #fcfcfb;
+}
+.client-shell .client-doc-queue > li { align-items: center; }
+.client-shell .client-doc-queue > li > div:first-child { flex-basis: min(145px, 70%); }
+.client-shell .client-doc-progress { display: flex; gap: 8px; align-items: center; margin-block-start: 6px; }
+.client-shell .client-doc-progress progress { margin: 0; height: 7px; accent-color: #795d39; }
+.client-shell .client-doc-progress small { color: #715632; font-variant-numeric: tabular-nums; }
+.client-shell .client-doc-tag {
+  padding: 5px 9px;
+  font-size: .72rem;
+  line-height: 1.25;
+  border: 1px solid #e1e7ed;
+  color: #344c63;
+  background: #f2f5f7;
+}
+.client-shell .client-doc-tag[data-tone="required"] { color: #6d4a20; background: #f8f1e3; border-color: #eadac0; }
+.client-shell .client-doc-tag[data-tone="pending"] { color: #314f6c; background: #edf3f7; border-color: #dce6ee; }
+.client-shell .client-doc-tag[data-tone="approved"] { color: #285644; background: #e9f3ee; border-color: #cfe3d8; }
+.client-shell .client-doc-tag[data-tone="replacement"] { color: #8a4720; background: #fbefe5; border-color: #f0d8c6; }
+.client-shell .client-doc-tag[data-tone="error"] { color: #872f3c; background: #f9eeed; border-color: #efd0cd; }
+.client-shell .client-doc-list > li,
+.client-shell .client-doc-queue > li { border-color: var(--doc-rule); padding-block: 14px; }
+.client-shell .client-doc-list > li:last-child { padding-block-end: 0; }
+.client-shell .client-doc-list strong { font-weight: 690; color: var(--doc-navy); }
+.client-shell .client-doc-list :is(small,strong) { overflow-wrap: anywhere; }
+.client-shell .client-doc-list .client-doc-record { gap: 10px; }
+.client-shell .client-doc-record-head { gap: 10px 13px; align-items: flex-start; }
+.client-shell .client-doc-record-head > div { flex: 1; min-inline-size: 0; }
+.client-shell .client-doc-record-head > .client-doc-file-icon { background: #eef2f4; color: #344b62; width: 34px; height: 34px; }
+.client-shell .client-doc-row-actions .text-link { color: #334d64; font-size: .82rem; min-height: 36px; }
+.client-shell .client-doc-row-actions .text-link:hover { color: var(--doc-navy); text-decoration: underline; }
+.client-shell .client-doc-history { border: 1px solid var(--doc-rule); background: #f7f8f9; }
+.client-shell .client-doc-quality { color: #724f23; background: var(--doc-paper); border: 1px solid #e7dac2; }
+.client-shell .client-doc-list .client-doc-attention { color: #724f23; background: #faf0dc; }
+
+.client-shell .client-doc-loading { color: var(--doc-secondary); }
+.client-shell .client-doc-loading > div { display: grid; gap: 12px; }
+.client-shell .client-doc-loading i { display: block; width: min(85%, 680px); height: 12px; border-radius: 5px; background: #e9edf0; }
+.client-shell .client-doc-loading i:nth-child(2) { width: min(65%, 480px); }
+.client-shell .client-doc-loading i:nth-child(3) { width: min(40%, 290px); }
+.client-shell .client-doc-status,
+.client-shell .client-doc-load-error { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 0; }
+.client-shell .client-doc-status { color: #285644; background: #edf6f1; border: 1px solid #d5e8de; font-size: .875rem; }
+.client-shell .client-doc-paused { border-color: #e3d6c1; background: #fcfaf5; }
+.client-shell .client-doc-paused a { text-decoration: underline; text-underline-offset: 3px; color: #715632; }
+.client-shell .client-doc-empty-state {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 14px;
+  margin: 0;
+  border: 1px solid var(--doc-rule);
+  border-radius: 9px;
+  background: #f7f8f9;
+}
+.client-shell .client-doc-empty-state strong { color: var(--doc-navy); }
+.client-shell .client-doc-empty-state p { margin: 3px 0 0; }
+
+.client-shell .client-doc-dialog {
+  color: var(--doc-ink);
+  border-color: var(--doc-rule);
+  border-radius: 14px;
+  box-shadow: 0 12px 38px #11243a28;
+  overscroll-behavior: contain;
+}
+.client-shell .client-doc-dialog::backdrop { background: #11243a75; backdrop-filter: none; }
+.client-shell .client-doc-reader { width: min(860px, calc(100% - 24px)); }
+.client-shell .client-doc-mask {
+  background: #eef1f3;
+  border-color: #d6dfe5;
+  border-radius: 9px;
+  color: var(--doc-navy);
+}
+.client-shell .client-doc-mask > div { min-height: 235px; align-content: center; }
+.client-shell .client-doc-mask > img { max-inline-size: 100%; height: auto; }
+.client-shell .client-doc-mask p,
+.client-shell .client-doc-safety { color: var(--doc-secondary); }
+.client-shell .client-doc-dialog footer { border-top: 1px solid var(--doc-rule); padding-top: 12px; }
+.client-shell .client-doc-pages span { font-size: .8rem; color: var(--doc-secondary); }
+.client-shell .client-doc-dialog input[type=checkbox] { accent-color: var(--doc-navy); }
+.client-shell .client-doc-safety { display: flex; align-items: flex-start; gap: 6px; line-height: 1.5; }
+.client-shell .client-doc-safety svg { flex: none; margin-top: 1px; }
+.client-shell .client-scan-frame { background: #eef1f3; border: 1px solid #cfd8de; border-radius: 6px; }
+.client-shell .client-scan-shade { background: #ba996d34; }
+.client-shell .client-scan-corner { background: var(--doc-navy); border-color: #fff; box-shadow: 0 0 0 2px var(--doc-brass); }
+.client-shell .client-scan-corner:focus-visible { outline-offset: 4px; }
+
+@media (min-width: 1220px) {
+  .client-shell .client-doc-shell:not(.client-doc-staff):has(.client-doc-upload) {
+    grid-template-columns: minmax(0,1.18fr) minmax(340px,1fr);
+    align-items: start;
+    align-content: start;
+  }
+  .client-shell .client-doc-shell:not(.client-doc-staff):has(.client-doc-upload) > :not(.client-doc-upload,.client-doc-records) { grid-column: 1 / -1; }
+}
+@media (max-width: 540px) {
+  .client-shell .client-doc-card > header > .btn { margin-inline-start: 0; }
+  .client-shell .client-doc-card > header > div { flex-basis: calc(100% - 55px); }
+  .client-shell .client-doc-register .client-doc-record-head > div { flex-basis: calc(100% - 48px); }
+  .client-shell .client-doc-register .client-doc-tag { margin-inline-start: 44px; }
+  .client-shell .client-doc-dialog { max-block-size: 94dvh; padding: 15px; }
+  .client-shell :is(.client-doc-shell,.client-doc-dialog) .btn { min-height: 42px; }
+  .client-shell .client-scan-corner { inline-size: 34px; block-size: 34px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .client-shell .client-doc-drop { transition: none; }
 }

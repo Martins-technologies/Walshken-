@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { Fragment, useCallback, useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { Icon } from "./brand";
 import { SecureDocumentViewer } from "./client-documents";
 import styles from "./client-communication.module.css";
@@ -25,20 +25,23 @@ export async function communicationRequest<T>(url:string,data?:Record<string,unk
   return result as T;
 }
 
-function ReadStatus({stamp}:{stamp:string|null}){
-  return <span className={styles.receipt} title={stamp?communicationDate(stamp):undefined}>
-    <Icon name="check" size={13}/>{stamp?"Read":"Sent"}
+function ReadStatus({stamp,client}:{stamp:string|null;client:boolean}){
+  return <span className={styles.receipt} data-read={client?!!stamp:undefined} title={stamp?communicationDate(stamp):undefined}>
+    <Icon name={client?"tick":"check"} size={13}/>{stamp?"Read":"Sent"}
   </span>;
 }
 
 function Conversation({caseId,audience,initialEndpoint=""}:{caseId:string;audience:Audience;initialEndpoint?:string}){
   const route="/api/client-conversations/"+audience;
+  const heading=useId();
+  const client=audience==="client";
   const [endpoint,setEndpoint]=useState(initialEndpoint),[thread,setThread]=useState<Thread|null>(null),[older,setOlder]=useState<Message[]>([]);
   const [pastCursor,setPastCursor]=useState<string|null>(null),[loadedOlder,setLoadedOlder]=useState(false);
   const [body,setBody]=useState(""),[attachment,setAttachment]=useState<CaseFile|null>(null),[files,setFiles]=useState<CaseFile[]|null>(null);
   const [preview,setPreview]=useState<Message|null>(null),[showFiles,setShowFiles]=useState(false),[finding,setFinding]=useState(false);
   const [error,setError]=useState(""),[sending,setSending]=useState(false),[loadingOlder,setLoadingOlder]=useState(false);
   const settled=useRef(new Set<string>()),scrollBox=useRef<HTMLDivElement>(null),submission=useRef<string|null>(null),scopeKey=useRef("");
+  const channelList=useRef<HTMLElement>(null),restoreChannelFocus=useRef(false);
   const url=useCallback((before?:string)=>{
     const params=new URLSearchParams({case:caseId});
     if(endpoint)params.set("endpoint",endpoint);
@@ -80,6 +83,12 @@ function Conversation({caseId,audience,initialEndpoint=""}:{caseId:string;audien
     if(!viewport||!thread||loadedOlder)return;
     viewport.scrollTop=viewport.scrollHeight;
   },[thread?.messages.at(-1)?.id,loadedOlder]);
+
+  useEffect(()=>{
+    if(!thread||!restoreChannelFocus.current)return;
+    restoreChannelFocus.current=false;
+    if(document.activeElement===document.body)channelList.current?.querySelector<HTMLButtonElement>('button[aria-pressed="true"]')?.focus({preventScroll:true});
+  },[thread]);
 
   const displayed=thread?[...older.filter(item=>!thread.messages.some(current=>item.id===current.id)),...thread.messages]:[];
   const unreadKey=displayed.filter(item=>item.direction!==own&&!item.viewer_read_at).map(item=>item.id).join(",");
@@ -157,31 +166,44 @@ function Conversation({caseId,audience,initialEndpoint=""}:{caseId:string;audien
   }
 
   const more=loadedOlder?pastCursor:thread?.before;
-  return <section className={styles.panel}>
-    <header className={styles.heading}><Icon name="message" size={20}/><div><h2>Secure messages</h2>
-      <p>{endpoint?"Office assistance for this case":"Private conversation with the assigned case team"}</p></div>
-      {Boolean(thread?.unread)&&<span className={styles.badge}>{thread?.unread} unread</span>}</header>
-    {audience==="client"&&Boolean(thread?.threads.length)&&<nav className={styles.channels} aria-label="Conversation channels">
-      {thread?.threads.map(channel=><button type="button" className={styles.channel} key={channel.endpoint||"representative"} disabled={sending}
-        aria-pressed={endpoint===channel.endpoint} onClick={()=>setEndpoint(channel.endpoint)}>
-        <span>{channel.kind==="Representative"?"Case team":channel.name}</span>{channel.unread>0&&<b>{channel.unread}<span className="sr-only"> unread</span></b>}
-      </button>)}
-    </nav>}
+  return <section className={`${styles.panel}${client?` ${styles.clientPanel}`:""}`} aria-labelledby={client?heading:undefined}>
+    <header className={styles.heading}>
+      {client?<span className={styles.headerIcon}><Icon name="message" size={23}/></span>:<Icon name="message" size={20}/>}
+      <div><h2 id={client?heading:undefined}>Secure messages</h2>
+        <p>{client?"Contact your case team or a Walshken office.":endpoint?"Office assistance for this case":"Private conversation with the assigned case team"}</p></div>
+      {Boolean(thread?.unread)&&<span className={styles.badge}>{thread?.unread} unread</span>}
+    </header>
+    <div className={styles.conversationBody}>
+      {client&&Boolean(thread?.threads.length)&&<nav ref={channelList} className={styles.channels} aria-label="Conversation channels">
+        <h3>Conversations</h3>
+        {thread?.threads.map(channel=><button type="button" className={styles.channel} key={channel.endpoint||"representative"} disabled={sending}
+          aria-pressed={endpoint===channel.endpoint} onClick={event=>{
+            if(endpoint!==channel.endpoint){restoreChannelFocus.current=event.detail===0;setEndpoint(channel.endpoint);}
+          }}>
+          <span className={styles.channelIcon}><Icon name={channel.kind==="Representative"?"users":"building"} size={17}/></span>
+          <span className={styles.channelName}>{channel.kind==="Representative"?"Case team":channel.name}</span>
+          {channel.unread>0&&<b>{channel.unread}<span className="sr-only"> unread</span></b>}
+        </button>)}
+      </nav>}
+      <div className={styles.conversationPane}>
     {thread&&<>
-      <div className={styles.threadTitle}>{thread.label}<span>{thread.writable?"Available":"Read-only"}</span></div>
-      {more&&<button type="button" className={styles.textButton} onClick={()=>void earlier()} disabled={loadingOlder}>{loadingOlder?"Loading…":"Load earlier messages"}</button>}
+      <div className={styles.threadTitle}>{client?<h3>{thread.label}</h3>:thread.label}<span data-writable={client?thread.writable:undefined}>{client&&<Icon name={thread.writable?"lock":"history"} size={13}/>} {thread.writable?"Available":"Read-only"}</span></div>
+      {more&&<button type="button" className={styles.textButton} onClick={()=>void earlier()} disabled={loadingOlder}>{client&&<Icon name="history" size={16}/>} {loadingOlder?"Loading…":"Load earlier messages"}</button>}
       <div ref={scrollBox} className={styles.thread} role="log" aria-label="Message history" tabIndex={0}>
-        {displayed.length?displayed.map(message=><article className={styles.message} data-side={message.direction===own?"own":"other"} data-message-id={message.id} key={message.id}>
+        {displayed.length?displayed.map((message,index)=><Fragment key={message.id}>
+          {client&&(index===0||new Date(message.created_at).toDateString()!==new Date(displayed[index-1].created_at).toDateString())&&
+            <p className={styles.day}><time dateTime={message.created_at}>{new Date(message.created_at).toLocaleDateString(undefined,{dateStyle:"long"})}</time></p>}
+          <article className={styles.message} data-side={message.direction===own?"own":"other"} data-message-id={message.id}>
           <header><strong>{message.direction===own?"You":message.display_name}</strong><time dateTime={message.created_at}>{communicationDate(message.created_at)}</time></header>
           {message.body&&<p>{message.body}</p>}
           {message.document_id&&message.filename&&<button type="button" className={styles.attachment} onClick={()=>setPreview(message)}>
-            <Icon name="file" size={16}/><span>{message.filename}<small>View secure copy · Version {message.version}</small></span></button>}
+            <Icon name="file" size={client?21:16}/><span>{message.filename}<small>View secure copy · Version {message.version}</small></span>{client&&<Icon name="external" size={16}/>}</button>}
           {message.attachment_unavailable&&<span className={styles.muted}>The attached document is no longer available.</span>}
-          {message.direction===own&&<ReadStatus stamp={message.recipient_read_at}/>}
-        </article>):<p className={styles.empty}>No messages yet. Start a conversation here.</p>}
+          {message.direction===own&&<ReadStatus stamp={message.recipient_read_at} client={client}/>}
+        </article></Fragment>):client?<div className={styles.messageEmpty}><span><Icon name="message" size={24}/></span><div><h4>No messages yet</h4><p>{thread.writable?"Send the first message using the box below.":"Messages will appear here when they are available."}</p></div></div>:<p className={styles.empty}>No messages yet. Start a conversation here.</p>}
       </div>
       {thread.writable?<form className={styles.form} method="post" onSubmit={send}>
-        <label>Message<textarea value={body} onChange={event=>{setBody(event.target.value);submission.current=null;}} maxLength={4000} rows={3} disabled={sending}/></label>
+        <label>Message<textarea placeholder={client?"Write a message…":undefined} value={body} onChange={event=>{setBody(event.target.value);submission.current=null;}} maxLength={4000} rows={3} disabled={sending}/></label>
         {!endpoint&&showFiles&&<label>Attach a case document
           <select value={attachment?.id??""} disabled={finding||sending} onChange={event=>{setAttachment(files?.find(file=>file.id===event.target.value)??null);submission.current=null;}}>
             <option value="">{finding?"Loading case documents…":files?.length?"Choose a document":"No case documents available"}</option>
@@ -190,17 +212,19 @@ function Conversation({caseId,audience,initialEndpoint=""}:{caseId:string;audien
         </label>}
         <footer>
           {!endpoint&&<button type="button" className="btn btn-outline btn-small" disabled={sending} onClick={()=>void browse()}>
-            <Icon name="file" size={16}/>{showFiles?"Hide documents":attachment?"Change document":"Attach document"}</button>}
-          {attachment&&<span className={styles.pin}>{attachment.filename}</span>}
-          <button type="submit" className="btn btn-blue btn-small" disabled={sending||(!body.trim()&&!attachment)}>{sending?"Sending…":"Send message"}</button>
+            <Icon name={client?"attachment":"file"} size={16}/>{showFiles?"Hide documents":attachment?"Change document":"Attach document"}</button>}
+          {attachment&&<span className={styles.pin}>{attachment.filename}{client&&<button type="button" className={styles.removeAttachment} aria-label="Remove attached document" disabled={sending} onClick={()=>{setAttachment(null);submission.current=null;}}><Icon name="close" size={15}/></button>}</span>}
+          <button type="submit" className="btn btn-blue btn-small" disabled={sending||(!body.trim()&&!attachment)}>{sending?"Sending…":"Send message"}{client&&<Icon name="send" size={15}/>}</button>
         </footer>
         {endpoint&&<p className={styles.muted}>Share sensitive case documents in your case-team conversation.</p>}
       </form>:<p className={styles.empty}>Sending is unavailable in this conversation.</p>}
     </>}
-    {!thread&&!error&&<p role="status" className={styles.empty}>Loading your conversation…</p>}
+    {!thread&&!error&&<p role="status" className={styles.empty}>{client&&<Icon name="message" size={17}/>} Loading your conversation…</p>}
     {error&&<p role="alert" className={styles.error}>{error}
       {!thread&&<button type="button" className={styles.textButton} onClick={()=>endpoint&&audience==="client"?setEndpoint(""):void refresh()}>{endpoint&&audience==="client"?"Open case team":"Try again"}</button>}
     </p>}
+      </div>
+    </div>
     {preview&&preview.document_id&&preview.version_id&&preview.filename&&preview.version&&preview.page_count&&<SecureDocumentViewer
       caseId={caseId} staff={audience==="staff"} item={{id:preview.document_id}}
       version={{id:preview.version_id,filename:preview.filename,version:preview.version,page_count:preview.page_count}} canDownload={false}
