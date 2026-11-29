@@ -60,7 +60,7 @@ export function ClientAccount(){
     <Feedback error={error} notice={notice}/>
     {!data&&(error?<button type="button" className="btn btn-outline" onClick={()=>void load()}>Retry loading profile</button>:<p className="client-loading" role="status">Loading your profile…</p>)}
     {data&&<div className="client-profile-layout">
-      <form method="post" key={data.version} onSubmit={save} onChange={()=>{setDirty(true);setNotice("");}}>
+      <form method="post" key={data.version} onSubmit={save} onChange={()=>{setDirty(true);setNotice("");}} onReset={()=>{setDirty(false);setError("");}}>
         {groups.map(([title,fields],index)=><section className="client-card" key={title}>
           <div className="client-card-heading client-settings-heading"><span className="client-symbol"><Icon name={["user","file","phone"][index]} size={17}/></span><h2>{title}</h2></div>
           <div className="client-form client-form-grid">{fields.map(field=><ProfileField key={field} field={field} data={data}/>)}</div>
@@ -68,7 +68,7 @@ export function ClientAccount(){
         <div className="client-profile-actions">
           <span aria-live="polite">{dirty?"You have unsaved changes.":notice||"Your profile is up to date."}</span>
           <div className="client-form-actions">
-            {dirty&&<button type="reset" className="btn btn-outline" disabled={busy} onClick={()=>{setDirty(false);setError("");}}>Discard changes</button>}
+            {dirty&&<button type="reset" className="btn btn-outline" disabled={busy}>Discard changes</button>}
             <button className="btn btn-blue" disabled={busy||!dirty}>{busy?"Saving…":"Save profile"}</button>
           </div>
         </div>
