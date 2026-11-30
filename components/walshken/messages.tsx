@@ -193,9 +193,11 @@ export function Messages({data,actor,refresh}:{data:ChatData;actor:Viewer;refres
   const [mobileThread,setMobileThread]=useState(false),[caret,setCaret]=useState(0),[mentionIndex,setMentionIndex]=useState(0);
   const [dismissMention,setDismissMention]=useState(false),[unseen,setUnseen]=useState(false);
   const [channelTab,setChannelTab]=useState("all"),[teamFilter,setTeamFilter]=useState(""),[advanced,setAdvanced]=useState(false),[emoji,setEmoji]=useState(false);
+  const [compactToolsOpen,setCompactToolsOpen]=useState(false);
   const [threadRoot,setThreadRoot]=useState(""),[focusedMessage,setFocusedMessage]=useState(""),[feedback,setFeedback]=useState("");
   const [report,setReport]=useState<RecordRow|null>(null),[attachmentPreview,setAttachmentPreview]=useState<ChatDocument|null>(null);
   const editor=useRef<HTMLTextAreaElement>(null),scroller=useRef<HTMLDivElement>(null),heading=useRef<HTMLHeadingElement>(null);
+  const compactTools=useRef<HTMLDivElement>(null),compactToolsToggle=useRef<HTMLButtonElement>(null);
   const workspace=useRef<HTMLElement>(null),conversationSearch=useRef<HTMLInputElement>(null),lastSelection=useRef<HTMLButtonElement|null>(null);
   const positions=useRef(new Map<string,ScrollPosition>()),plannedScroll=useRef<{ key:string; position:ScrollPosition|"latest" }|null>(null);
   const sequence=useRef(0),busy=useRef(""),latest=useRef(""),lastRead=useRef(""),sendRequests=useRef(new Map<string,{signature:string;id:string}>());
@@ -417,6 +419,12 @@ export function Messages({data,actor,refresh}:{data:ChatData;actor:Viewer;refres
     return()=>viewport.removeEventListener("resize",resize);
   },[]);
 
+  useEffect(()=>{
+    if(compactToolsOpen&&window.matchMedia(mobileLayout).matches) {
+      compactTools.current?.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus({preventScroll:true});
+    }
+  },[compactToolsOpen]);
+
   function rememberPosition(){
     if(scroller.current&&timeline.key===key)positions.current.set(key,scrollPosition(scroller.current));
   }
@@ -435,7 +443,7 @@ export function Messages({data,actor,refresh}:{data:ChatData;actor:Viewer;refres
     if(id!==target)parentRequest.current={id:"",at:0,sequence:parentRequest.current.sequence+1};
     setTarget(id);setHistory([]);setSearch("");setSearchTerm("");setPinned(false);setEditing(null);setForward(null);
     setDismissMention(false);setMobileThread(Boolean(id));setDialog("");setRecipient("");setError("");
-    setCaret(0);setAdvanced(false);setEmoji(false);setThreadRoot(root);setFocusedMessage(message);setFeedback("");setAttachmentPreview(null);setReport(null);
+    setCaret(0);setAdvanced(false);setEmoji(false);setCompactToolsOpen(false);setThreadRoot(root);setFocusedMessage(message);setFeedback("");setAttachmentPreview(null);setReport(null);
     updateChatUrl(id,message,root);
     if(id&&data.productivityEnabled&&Number(data.rows?.find(row=>row.id===id)?.unread)>0){
       void clearStaffChatUnread(id).then(refresh,()=>{});
@@ -716,7 +724,9 @@ export function Messages({data,actor,refresh}:{data:ChatData;actor:Viewer;refres
         {!!fileError&&<p className="chat-error" role="alert">{fileError}</p>}
         {typing.some(id=>id!==actor.id)&&<p className={tools.typing} role="status">{typing.filter(id=>id!==actor.id).map(id=>members.find(member=>member.id===id)?.name??"A member").join(", ")} {typing.filter(id=>id!==actor.id).length===1?"is":"are"} typing…</p>}
         {thread.chatPeerRestricted&&<p className={tools.feedback}>You have restricted this direct conversation. Change the restriction in Conversation settings to send messages.</p>}
-        <form className="chat-compose" method="post" onSubmit={send} onDragOver={event=>{
+        <form className="chat-compose" method="post" onSubmit={send} onKeyDown={event=>{
+          if(event.key==="Escape"&&compactToolsOpen){setCompactToolsOpen(false);compactToolsToggle.current?.focus();}
+        }} onDragOver={event=>{
           if(canAttach&&event.dataTransfer.types.includes("Files")){event.preventDefault();event.dataTransfer.dropEffect="copy";}
         }} onDrop={event=>{
           if(canAttach&&event.dataTransfer.files.length){event.preventDefault();void uploadFiles(Array.from(event.dataTransfer.files));}
@@ -730,7 +740,7 @@ export function Messages({data,actor,refresh}:{data:ChatData;actor:Viewer;refres
             </div>)}
           </div>}
           <div className="chat-compose-box">
-            {extras&&<div className="chat-composer-format"><ChatTools advanced={advanced} emoji={emoji} changeAdvanced={()=>setAdvanced(!advanced)} changeEmoji={()=>setEmoji(!emoji)}
+            {extras&&<div ref={compactTools} id="chat-composer-format" className={`chat-composer-format${compactToolsOpen?" compact-tools-open":""}`}><ChatTools advanced={advanced} emoji={emoji} changeAdvanced={()=>setAdvanced(!advanced)} changeEmoji={()=>setEmoji(!emoji)}
               format={decorate} insert={text=>insertAtCaret("","",text)} canAnnounce={canAnnounce&&!editing&&!reply} canPrioritize={Boolean(data.productivityEnabled)&&!editing}
               announcement={!editing&&announcement} setAnnouncement={enabled=>updateDraft({announcement:enabled,priority:(enabled||data.productivityEnabled)&&priority})}
               priority={!editing&&priority} setPriority={enabled=>updateDraft({priority:enabled})} disabled={sending||thread.chatPeerRestricted===true}/>
@@ -744,8 +754,10 @@ export function Messages({data,actor,refresh}:{data:ChatData;actor:Viewer;refres
               aria-autocomplete="list" aria-controls={suggestions.length?"mention-options":undefined} aria-activedescendant={suggestions.length?`mention-option-${mentionIndex%suggestions.length}`:undefined}
               onChange={event=>{setBody(event.target.value);setCaret(event.target.selectionStart);setDismissMention(false);setMentionIndex(0);reportTyping(Boolean(event.target.value.trim()));}}
               onPaste={event=>{if(canAttach&&event.clipboardData.files.length){event.preventDefault();void uploadFiles(Array.from(event.clipboardData.files));}}}
-              onSelect={event=>setCaret(event.currentTarget.selectionStart)} onKeyDown={composerKey} onBlur={()=>reportTyping(false)} disabled={sending||thread.chatPeerRestricted===true}/>
+              onSelect={event=>setCaret(event.currentTarget.selectionStart)} onFocus={()=>setCompactToolsOpen(false)} onKeyDown={composerKey} onBlur={()=>reportTyping(false)} disabled={sending||thread.chatPeerRestricted===true}/>
             <div className="chat-compose-bottom"><div className="chat-compose-tools">
+              {extras&&<button type="button" ref={compactToolsToggle} className="chat-attach chat-compact-format-toggle" title="Formatting and message options" aria-label="Formatting and message options"
+                aria-controls="chat-composer-format" aria-expanded={compactToolsOpen} onClick={()=>setCompactToolsOpen(open=>!open)}><Icon name="filter" size={16}/></button>}
               {data.messageDocumentsEnabled&&current.kind!=="External"&&!editing&&<button type="button" className="chat-attach" aria-label={uploading?"Uploading files":"Attach files"} title="Attach files" onClick={()=>setDialog("attach")} disabled={!canAttach||uploading||attachments.length>=chatAttachmentLimit}>
                 <Icon name="attachment" size={16}/> <span className="chat-adaptive-tool-label">{uploading?"Uploading…":"Attach files"}</span>
               </button>}
