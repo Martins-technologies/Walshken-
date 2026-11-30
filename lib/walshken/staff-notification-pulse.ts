@@ -7,5 +7,6 @@ export async function staffNotificationPulse(db: Db, actor: Actor) {
     one<{id:string;created_at:string;href:string}>(db,"SELECT id,created_at,href FROM notifications WHERE employee_id=? AND read_at IS NULL ORDER BY created_at DESC,id DESC LIMIT 1",actor.id),
   ]);
   const browserQuiet = latest ? await staffChatBrowserAlertsQuiet(db,actor,latest.href) : false;
-  return {unread:count?.count ?? 0, latest:latest ? {id:latest.id,createdAt:latest.created_at} : null,browserQuiet};
+  return {unread:count?.count ?? 0, latest:latest ? {id:latest.id,createdAt:latest.created_at} : null,
+    ...(browserQuiet ? { browserQuiet:true } : {})};
 }
