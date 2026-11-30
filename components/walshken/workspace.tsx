@@ -15,7 +15,6 @@ import "./staff-portal.css";
 export type Viewer = {id:string;name:string;role:Role;timeZone:string;employeeNo:string;customRoleName?:string;staffChatPresence?:boolean;instantCalls?:boolean};
 const links: readonly (readonly [string,string,string])[] = [...staffNav.flatMap<readonly [string,string,string]>((group)=>group.items),...adminNav];
 const notes:Record<string,string>={
-  messages:"Keep conversations with your authorized teammates in one place.",
   calls:"Schedule private meetings and join authorized rooms.",
   tasks:"Track priorities, progress and review.",
   projects:"See the workstreams you’re part of.",
@@ -118,7 +117,8 @@ export function Workspace({section,allowed,actor}:{section:string;allowed:readon
     try{await api("session/logout",{});window.location.assign("/staff");}
     catch(e){setSigningOut(false);if(drawer)closeDrawer();setError(e instanceof Error?e.message:"Sign out could not be completed.");}
   }
-  return <div className="workspace staff-premium">
+  const messaging = section==="messages";
+  return <div className={`workspace staff-premium${messaging?" staff-messaging-page":""}`}>
     <a className="skip-link" href="#staff-main">Skip to workspace content</a>
     {drawer&&<div className="drawer-scrim" onClick={closeDrawer} aria-hidden="true"/>}
     <aside ref={aside} id="staff-navigation" role={drawer?"dialog":undefined} aria-modal={drawer||undefined} aria-label={drawer?"Workspace menu":undefined} className={drawer?"staff-sidebar open":"staff-sidebar"}>
@@ -143,9 +143,9 @@ export function Workspace({section,allowed,actor}:{section:string;allowed:readon
           {canProfile&&<a href={href("profile")} className="avatar avatar-small" aria-label="My profile" title="My profile">{initials(actor.name)}</a>}
         </div></header>
       <main className="workspace-main" id="staff-main" tabIndex={-1}>
-        <div className="workspace-title"><div>
+        {messaging ? <h1 className="sr-only">Messages</h1> : <div className="workspace-title"><div>
           <h1>{isDashboard?`Welcome, ${actor.name.trim().split(/\s+/)[0]}`:nav?.[1]}</h1>{notes[section]&&<p>{notes[section]}</p>}</div>
-          {isDashboard&&<time className="workspace-date"><Icon name="calendar" size={16}/>{new Intl.DateTimeFormat("en-CA",{dateStyle:"full",timeZone:actor.timeZone}).format(new Date())}</time>}</div>
+          {isDashboard&&<time className="workspace-date"><Icon name="calendar" size={16}/>{new Intl.DateTimeFormat("en-CA",{dateStyle:"full",timeZone:actor.timeZone}).format(new Date())}</time>}</div>}
         {error&&<div className="workspace-alert" role="alert"><Icon name="alert" size={19}/><span>{error}</span><button type="button" className="btn btn-outline btn-small" onClick={()=>{setError("");refresh();}}>Try again</button></div>}
         {!data&&!error&&<div className="workspace-loading" role="status"><span className="sr-only">Loading {nav?.[1]??"workspace"}</span><div aria-hidden="true"/><div aria-hidden="true"/><div aria-hidden="true"/></div>}
         {data&&(isAdminSection?<AdminViews section={section} actor={actor} data={data} refresh={refresh} setQuery={setQuery}/>

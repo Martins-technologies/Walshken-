@@ -174,6 +174,8 @@ function DirectPicker({onOpen,onOpening,recipient}:{onOpen:(id:string)=>void;onO
   </div>;
 }
 
+const conversationContextMinWidth=1080;
+
 export function Messages({data,actor,refresh}:{data:ChatData;actor:Viewer;refresh:()=>void}) {
   const [target,setTarget]=useState(""),[timeline,setTimeline]=useState({ key: "", data: emptyThread });
   const [conversationContext,setConversationContext]=useState<{id:string;rows:RecordRow[]}>({id:"",rows:[]});
@@ -328,7 +330,7 @@ export function Messages({data,actor,refresh}:{data:ChatData;actor:Viewer;refres
   },[timeline]);
 
   const loadConversationContext=useCallback(async(force=false)=>{
-    if(!target||!threadRoot||!window.matchMedia("(min-width: 1240px)").matches)return;
+    if(!target||!threadRoot||(workspace.current?.getBoundingClientRect().width??0)<conversationContextMinWidth)return;
     if(!force&&parentRequest.current.id===target&&Date.now()-parentRequest.current.at<3500)return;
     const request={id:target,at:Date.now(),sequence:parentRequest.current.sequence+1};
     parentRequest.current=request;
@@ -345,12 +347,15 @@ export function Messages({data,actor,refresh}:{data:ChatData;actor:Viewer;refres
   },[target,threadRoot]);
 
   useEffect(()=>{
-    if(!threadRoot)return;
-    const desktop=window.matchMedia("(min-width: 1240px)");
-    const resize=()=>void loadConversationContext(true);
-    resize();
-    desktop.addEventListener("change",resize);
-    return()=>desktop.removeEventListener("change",resize);
+    if(!threadRoot||!workspace.current)return;
+    let visible=false;
+    const observer=new ResizeObserver(entries=>{
+      const wide=(entries[0]?.target.getBoundingClientRect().width??0)>=conversationContextMinWidth;
+      if(wide&&!visible)void loadConversationContext(true);
+      visible=wide;
+    });
+    observer.observe(workspace.current);
+    return()=>observer.disconnect();
   },[loadConversationContext,threadRoot]);
   const {connected,presence,typing,reportTyping,acknowledge,preferences:presencePrefs,setPresencePreferences}=useStaffMessageStream({
     enabled:Boolean(data.realtimeEnabled),conversation:target,onThread:()=>{void load();void loadConversationContext();},onList:refresh,
@@ -555,6 +560,12 @@ export function Messages({data,actor,refresh}:{data:ChatData;actor:Viewer;refres
     }
     finally{setSending(false);}
   }
+  const canDiscoverChannels=extras&&staffFeatureAllowed(actor,"channels");
+  const canDiscoverTeams=extras&&data.staffTeamLifecycleEnabled&&staffFeatureAllowed(actor,"teams");
+  const canReviewReports=extras&&actor.role==="super_admin";
+  const pendingWork=pending.length+Number(data.chatPendingReports??0);
+  const hasTools=Boolean(canDiscoverChannels||canDiscoverTeams||extras&&data.chatCalling||removedGroups.length||
+    data.communicationOversight||policy||isAdmin||canReviewReports||data.realtimeEnabled&&presencePrefs);
   const scope:Field[]=kind==="Department"?[{name:"department",label:"Department",options:options(data.departments??[]),required:true}]
     :kind==="Project"?[{name:"project",label:"Project",options:options(data.projects??[]),required:true}]
     :kind==="Country"?[{name:"country",label:"Country",options:countries.map(country=>[country.code,country.name]),required:true}]
@@ -562,24 +573,30 @@ export function Messages({data,actor,refresh}:{data:ChatData;actor:Viewer;refres
 
   return <section ref={workspace} className={`chat-workspace ${layout.workspace} ${threadRoot&&current?layout.threadWorkspace:""} ${mobileThread?"show-thread":""}`} aria-label="Messaging">
     <aside className="chat-sidebar">
-      <div className="chat-sidebar-title"><div><h2>Messages</h2><span>{(data.rows??[]).filter(row=>!row.archived).length} conversations</span></div>
-        {canStart&&<button className="chat-new btn btn-small" type="button" onClick={startConversation}><Icon name="plus" size={17}/> New message</button>}
+      <div className="chat-rail-controls">
+        <div className="chat-sidebar-title">
+          <h2>Messages</h2>
+          {canStart&&<button className="chat-new btn btn-small" type="button" onClick={startConversation}><Icon name="plus" size={17}/> New message</button>}
+        </div>
+        <label className="chat-find"><Icon name="search" size={17}/><span className="sr-only">Find a conversation</span>
+          <input ref={conversationSearch} type="search" value={query} onChange={event=>setQuery(event.target.value)} placeholder="Find a conversation" maxLength={100}/></label>
+        {extras&&<div className="chat-category-tabs" aria-label="Conversation categories">
+          {[['all','All'],['chats','Chats'],['channels','Channels'],['favorites','Favorites'],...(channelTab==="meetings"?[['meetings','Meetings']]:[])].map(([value,label])=>
+            <button key={value} type="button" aria-pressed={channelTab===value}
+              onClick={()=>{setChannelTab(value);setTeamFilter("");}}>{label}</button>)}
+        </div>}
+        <div className="chat-rail-actions" aria-label="Messaging tools">
+          {data.productivityEnabled&&<StaffChatQuickViews openConversation={select} revision={quickRevision}/>}
+          <button className="chat-rail-button" type="button" aria-pressed={archived} title={archived?"Show inbox":"Show archived conversations"}
+            onClick={()=>setArchived(!archived)}><Icon name="history" size={15}/>{archived?"Inbox":"Archived"}</button>
+          {hasTools&&<button className="chat-rail-button chat-rail-more" type="button" title="More messaging tools" aria-label="More messaging tools" aria-haspopup="dialog"
+            onClick={()=>setDialog("messaging-tools")}><Icon name="more" size={18}/>
+            {isAdmin&&pendingWork>0&&<span className="chat-tool-indicator" aria-label={`${pendingWork} pending items`}/>}</button>}
+        </div>
+        {teams.length>0&&channelTab==="channels"&&staffFeatureAllowed(actor,"teams")&&<label className="chat-rail-team"><span>Team</span><select value={teamFilter}
+          onChange={event=>setTeamFilter(event.target.value)}><option value="">All teams</option>{teams.map(team=><option key={String(team.id)} value={String(team.id)}>{team.name}</option>)}</select></label>}
       </div>
-      <label className="chat-find"><Icon name="search" size={17}/><span className="sr-only">Find a conversation</span>
-        <input ref={conversationSearch} type="search" value={query} onChange={event=>setQuery(event.target.value)} placeholder="Find a conversation" maxLength={100}/></label>
-      <div className="chat-tabs" aria-label="Conversation filter">
-        <button type="button" aria-pressed={!archived} onClick={()=>setArchived(false)}>Inbox</button>
-        <button type="button" aria-pressed={archived} onClick={()=>setArchived(true)}>Archived</button>
-      </div>
-      {extras&&<><div className={tools.toolbar} aria-label="Conversation categories">
-        {[['all','All'],['chats','Chats'],['channels','Channels'],['favorites','Favorites'],...(data.chatCalling?[['meetings','Meeting chats']]:[])].map(([value,label])=><button type="button" key={value} className={tools.smallButton}
-          aria-pressed={channelTab===value} onClick={()=>{setChannelTab(value);setTeamFilter("");}}>{label}</button>)}
-        {staffFeatureAllowed(actor,"channels")&&<button className={tools.smallButton} type="button" onClick={()=>setDialog("discover")}>Discover channels</button>}
-        {data.staffTeamLifecycleEnabled&&staffFeatureAllowed(actor,"teams")&&<button className={tools.smallButton} type="button" onClick={()=>{setDiscoverTeam("");setDialog("discover-teams");}}>Discover teams</button>}
-        {data.productivityEnabled&&<StaffChatQuickViews openConversation={select} revision={quickRevision}/>}
-      </div>{teams.length>0&&channelTab==="channels"&&staffFeatureAllowed(actor,"teams")&&<label className="chat-dialog-field">Team<select value={teamFilter}
-        onChange={event=>setTeamFilter(event.target.value)}><option value="">All teams</option>{teams.map(team=><option key={String(team.id)} value={String(team.id)}>{team.name}</option>)}</select></label>}</>}
-      {removedGroups.length>0&&<button type="button" className="text-link" onClick={()=>setDialog("removed-groups")}>Removed groups</button>}
+      <div className="chat-list-heading"><span>{archived?"Archived":"Conversations"}</span><span>{channels.length}</span></div>
       <nav className="chat-conversations" aria-label="Conversations">
         {channels.map(row=><button type="button" className={`chat-channel ${target===row.id?"selected":""}`} key={value(row,"id")} aria-current={target===row.id?"true":undefined} data-chat-conversation={row.id} onClick={event=>{lastSelection.current=event.currentTarget;select(value(row,"id"));}}>
           <span className={`chat-avatar ${row.kind==="Direct"?"person":"group"}`}>{row.kind==="Direct"?<ChatProfilePhoto conversation={String(row.id)} employee={photos.get(row.id)??""}>{initials(value(row,"title"))}</ChatProfilePhoto>:<ChatAvatar
@@ -595,13 +612,6 @@ export function Messages({data,actor,refresh}:{data:ChatData;actor:Viewer;refres
           {!query&&!archived&&canStart&&channelTab==="all"&&<button type="button" className="btn btn-outline btn-small" onClick={startConversation}>New message</button>}
         </div>}
       </nav>
-      {(isAdmin||data.communicationOversight)&&<div className="chat-admin-bar">
-        {data.communicationOversight&&<button type="button" onClick={()=>setDialog("oversight")}><Icon name="users" size={17}/>Communication management</button>}
-        {policy&&<button type="button" onClick={()=>setDialog("policy")}><Icon name="settings" size={17}/>Messaging policy</button>}
-        {isAdmin&&<button type="button" onClick={()=>setDialog("requests")}><Icon name="users" size={17}/>Group requests{pending.length>0&&<b>{pending.length}</b>}</button>}
-        {extras&&actor.role==="super_admin"&&<button type="button" onClick={()=>setDialog("reports")}><Icon name="shield" size={17}/>Message reports{Boolean(data.chatPendingReports)&&<b>{data.chatPendingReports}</b>}</button>}
-      </div>}
-      {data.realtimeEnabled&&presencePrefs&&<button type="button" className={tools.smallButton} onClick={()=>setDialog("presence")}>{presencePrefs.statusEnabled?"Status and privacy":"Presence privacy"}</button>}
     </aside>
     {threadRoot&&current&&<aside className={layout.conversationContext} aria-label="Conversation alongside the thread">
       <div className={layout.contextHeading}><div><h3>{current.title}</h3><p>Conversation</p></div><button type="button" className="icon-button" aria-label="Close thread" onClick={latestMessages}><Icon name="close" size={17}/></button></div>
@@ -615,18 +625,25 @@ export function Messages({data,actor,refresh}:{data:ChatData;actor:Viewer;refres
       </div>
     </aside>}
     <div className="chat-main">
-      {!current?<div className="chat-welcome"><span className="chat-welcome-icon"><Icon name="message" size={40}/></span>
-        <h2>A space to keep work moving.</h2><p>Open a conversation with your team. Messages and shared discussions stay within your permitted workspace.</p>
-        {canStart&&<button className="btn btn-blue" type="button" onClick={startConversation}><Icon name="plus" size={18}/>Start a conversation</button>}
+      {!current?<div className="chat-welcome"><span className="chat-welcome-icon" aria-hidden="true"><Icon name="message" size={28}/></span>
+        <h2>Select a conversation</h2><p>Choose a chat from the list to read messages and reply.</p>
+        {canStart&&<button className="btn btn-blue" type="button" onClick={startConversation}><Icon name="plus" size={17}/>New message</button>}
         <button className="chat-mobile-back" type="button" onClick={backToConversations}>View conversations</button>
       </div>:<>
         <header className="chat-header">
           <button className="icon-button chat-mobile-back" type="button" aria-label="Back to conversations" onClick={backToConversations}><Icon name="left"/></button>
           <span className="chat-avatar group">{current.kind==="Direct"?<ChatProfilePhoto conversation={target} employee={photos.get(current.id)??""}>
-            <Icon name="user" size={22}/></ChatProfilePhoto>:<Icon name={current.kind==="Private"?"lock":"hash"} size={22}/>}</span>
-          <div className="chat-heading-copy"><h2 ref={heading} tabIndex={-1}>{current.title}</h2><button type="button" aria-label={`View ${members.length} participants`} onClick={()=>setDialog("members")}>{groupName(current.kind)} · {members.length} participants</button>
-          {peerAvailability&&<span className={tools.channelMarker}>{peerAvailability}</span>}
-          {!!peerActivity?.statusText&&<span className={layout.statusMessage} title={peerActivity.statusText}>{peerActivity.statusText}</span>}</div>
+            {initials(value(current,"title"))}</ChatProfilePhoto>:<Icon name={current.kind==="Private"?"lock":"hash"} size={20}/>}</span>
+          <div className="chat-heading-copy">
+            <h2 ref={heading} tabIndex={-1} title={String(current.title)}>{current.title}</h2>
+            <div className="chat-heading-meta">
+              <button type="button" aria-label={members.length?`View ${members.length} participants`:"View participants"} onClick={()=>setDialog("members")}>
+                {current.kind==="Direct"?groupName(current.kind):members.length?`${members.length} participants`:groupName(current.kind)}
+              </button>
+              {peerAvailability&&<span className="chat-presence-indicator" data-online={peerActivity?.online===true}>{peerAvailability}</span>}
+              {!!peerActivity?.statusText&&<span className={layout.statusMessage} title={peerActivity.statusText}>{peerActivity.statusText}</span>}
+            </div>
+          </div>
           <div className="chat-header-actions">
             {current.kind==="Meeting"&&current.meeting_id&&<a className="btn btn-outline btn-small" href={`/staff/calls?meeting=${encodeURIComponent(value(current,"meeting_id"))}`}><Icon name="video" size={16}/>Open meeting</a>}
             {data.chatCalling&&actor.role!=="guest"&&current.kind!=="Meeting"&&current.kind!=="External"&&<ChatCallButtons conversation={target} {...data.chatCalling}/>}
@@ -635,20 +652,21 @@ export function Messages({data,actor,refresh}:{data:ChatData;actor:Viewer;refres
             {!extras&&<Quick path="messages/archive" data={{conversation:target,archived:current.archived?"0":"1"}} refresh={refresh}>{current.archived?"Restore":"Archive"}</Quick>}
           </div>
         </header>
-        {currentMeta?.description&&<p className={tools.helper}>{currentMeta.description}</p>}
+        {currentMeta?.description&&<p className="chat-conversation-description" title={String(currentMeta.description)}>{currentMeta.description}</p>}
         {(threadRoot||focusedMessage)&&<div className={tools.toolbar}><button type="button" className={tools.smallButton} onClick={latestMessages}>Back to conversation</button>
           <span className={tools.helper}>{threadRoot?"Thread replies":"Selected message"}</span></div>}
-        <div className="chat-toolbar"><label className="chat-find"><Icon name="search" size={17}/><span className="sr-only">Search messages</span>
-          <input type="search" value={search} onChange={event=>{rememberPosition();setSearch(event.target.value);setHistory([]);}} maxLength={100} placeholder="Search in this conversation"/></label>
-          <button type="button" aria-pressed={pinned} className={`chat-pin-filter ${pinned?"active":""}`} onClick={()=>{rememberPosition();setPinned(!pinned);setHistory([]);}}><Icon name="pin" size={17}/>Pinned</button>
-        </div>
-        <div className="chat-page-nav">
-          <button className="text-link" type="button" disabled={!thread.next||loading} onClick={()=>{rememberPosition();if(thread.next)setHistory(previous=>[...previous,thread.next!]);}}><Icon name="previous" size={15}/>Earlier</button>
-          <span>{loading?"Loading messages…":search?"Search results":pinned?"Pinned messages":before?"Earlier messages":"Latest messages"}</span>
-          <button className="text-link" type="button" disabled={!before||loading} onClick={()=>{rememberPosition();setHistory(previous=>previous.slice(0,-1));}}>Newer<Icon name="next" size={15}/></button>
-          {before&&<button className="text-link" type="button" onClick={()=>{positions.current.delete(JSON.stringify([target,searchTerm,"",pinned,threadRoot,focusedMessage]));setHistory([]);}}>Latest</button>}
+        <div className="chat-toolbar">
+          <label className="chat-find"><Icon name="search" size={16}/><span className="sr-only">Search messages</span>
+            <input type="search" value={search} onChange={event=>{rememberPosition();setSearch(event.target.value);setHistory([]);}} maxLength={100} placeholder="Search messages"/></label>
+          <button type="button" aria-pressed={pinned} className={`chat-pin-filter ${pinned?"active":""}`} onClick={()=>{rememberPosition();setPinned(!pinned);setHistory([]);}}><Icon name="messagePin" size={16}/>Pinned</button>
+          {(thread.next||before)&&<div className="chat-page-nav" aria-label="Message history">
+            <button className="text-link" type="button" disabled={!thread.next||loading} onClick={()=>{rememberPosition();if(thread.next)setHistory(previous=>[...previous,thread.next!]);}}><Icon name="previous" size={14}/>Earlier</button>
+            <button className="text-link" type="button" disabled={!before||loading} onClick={()=>{rememberPosition();setHistory(previous=>previous.slice(0,-1));}}>Newer<Icon name="next" size={14}/></button>
+            {before&&<button className="text-link" type="button" onClick={()=>{positions.current.delete(JSON.stringify([target,searchTerm,"",pinned,threadRoot,focusedMessage]));setHistory([]);}}>Latest</button>}
+          </div>}
         </div>
         <div className="chat-timeline" ref={scroller} role="log" tabIndex={0} aria-label="Messages" aria-live="polite" aria-busy={loading} onScroll={()=>{const node=scroller.current;if(node&&node.scrollHeight-node.scrollTop-node.clientHeight<80)setUnseen(false);}}>
+          {loading&&!thread.rows.length&&<div className="chat-timeline-loading" role="status">Loading messages…</div>}
           {!loading&&!thread.rows.length&&<Empty icon="message" title={error?"Conversation unavailable":search?"No messages match your search":pinned?"No pinned messages":"Say hello to your team"} body={error?"Refresh the conversation to check your access.":search?"Try a different word.":pinned?"Pin a message to keep it easy to find.":"Send the first message below."}/>}
           {thread.rows.map((row,index)=>{
             const own=row.sender_id===actor.id,removed=!!row.deleted_at;
@@ -663,10 +681,10 @@ export function Messages({data,actor,refresh}:{data:ChatData;actor:Viewer;refres
                 {!own&&<span className="chat-avatar person"><ChatProfilePhoto conversation={target} employee={String(row.sender_id??"")} onlyInitials={!memberPhotos.has(String(row.sender_id))}>
                   {initials(value(row,"name"))}</ChatProfilePhoto></span>}
                 <div className="chat-post-content"><div className="chat-post-heading"><strong>{own?"You":row.name}</strong><time title={dateText(row.created_at,true,actor.timeZone)}>{new Intl.DateTimeFormat("en",{hour:"numeric",minute:"2-digit",timeZone:actor.timeZone}).format(new Date(String(row.created_at)))}</time>
-                  {!!row.edited_at&&<small>edited</small>}{!!row.forwarded&&<small>forwarded</small>}{!!row.pinned&&<span className="chat-pinned-tag"><Icon name="pin" size={12}/>Pinned</span>}
+                  {!!row.edited_at&&<small>edited</small>}{!!row.forwarded&&<small>forwarded</small>}{!!row.pinned&&<span className="chat-pinned-tag"><Icon name="messagePin" size={12}/>Pinned</span>}
                   {(!!row.announcement||!!row.priority)&&<span className={`${tools.announcement} ${row.priority?tools.important:""}`}>{row.announcement?(row.priority?"Important announcement":"Announcement"):"Important"}</span>}
                 </div>
-                <div className={`chat-bubble ${removed?"removed":""}`}>
+                <div className="chat-message-row"><div className={`chat-bubble ${removed?"removed":""}`}>
                   {row.reply_name&&!removed&&<blockquote>{row.visible_reply_id
                     ?<button type="button" className="chat-reply-jump" onClick={()=>openMessage(String(row.visible_reply_id))} aria-label={`View original message from ${row.reply_name}`}><strong>{row.reply_name}</strong><span>{String(row.reply_body).slice(0,160)}</span></button>
                     :<><strong>{row.reply_name}</strong><p>{String(row.reply_body).slice(0,160)}</p></>}</blockquote>}
@@ -677,9 +695,10 @@ export function Messages({data,actor,refresh}:{data:ChatData;actor:Viewer;refres
                     </button>)}
                   {!removed&&!!row.attachment_unavailable&&<span className="chat-file-unavailable">Document unavailable</span>}
                 </div>
-                {!removed&&<div className="chat-post-footer">
+                {!removed&&<button className="chat-action-trigger" type="button" aria-label="Message actions" aria-haspopup="dialog" onClick={()=>setDialog(`actions:${row.id}`)}><Icon name="more" size={18}/></button>}
+                </div>
+                {!removed&&(own||Boolean(String(row.reactions??"").trim())||extras&&!threadRoot&&Number(row.thread_count)>0)&&<div className="chat-post-footer">
                   {String(row.reactions??"").trim()&&<div className="chat-reaction-counts">{messageReactions.filter(emoji=>String(row.reactions).includes(emoji)).map(emoji=><Quick key={emoji} path="messages/reaction" data={{conversation:target,id:row.id,emoji}} refresh={()=>void load()}>{emoji} {String(row.reactions).split(" ").filter(item=>item===emoji).length}</Quick>)}</div>}
-                  <button className="chat-action-trigger" type="button" aria-label="Message actions" aria-haspopup="dialog" onClick={()=>setDialog(`actions:${row.id}`)}><Icon name="more" size={19}/></button>
                   {extras&&!threadRoot&&Number(row.thread_count)>0&&<button className={tools.threadFlag} type="button" onClick={()=>showThread(String(row.id))}>{row.thread_count} {Number(row.thread_count)===1?"reply":"replies"}</button>}
                   {own&&(readers.length||delivered.length?<button type="button" className="chat-read-status" title={readers.length?readers.join(", "):delivered.join(", ")}
                     aria-label={readers.length?`Read by ${readers.length}. View receipt details`:`Delivered to ${delivered.length}. View receipt details`} onClick={()=>setDialog(`receipt:${row.id}`)}>
@@ -711,13 +730,14 @@ export function Messages({data,actor,refresh}:{data:ChatData;actor:Viewer;refres
             </div>)}
           </div>}
           <div className="chat-compose-box">
-            {extras&&<ChatTools advanced={advanced} emoji={emoji} changeAdvanced={()=>setAdvanced(!advanced)} changeEmoji={()=>setEmoji(!emoji)}
+            {extras&&<div className="chat-composer-format"><ChatTools advanced={advanced} emoji={emoji} changeAdvanced={()=>setAdvanced(!advanced)} changeEmoji={()=>setEmoji(!emoji)}
               format={decorate} insert={text=>insertAtCaret("","",text)} canAnnounce={canAnnounce&&!editing&&!reply} canPrioritize={Boolean(data.productivityEnabled)&&!editing}
               announcement={!editing&&announcement} setAnnouncement={enabled=>updateDraft({announcement:enabled,priority:(enabled||data.productivityEnabled)&&priority})}
-              priority={!editing&&priority} setPriority={enabled=>updateDraft({priority:enabled})} disabled={sending||thread.chatPeerRestricted===true}/>}
+              priority={!editing&&priority} setPriority={enabled=>updateDraft({priority:enabled})} disabled={sending||thread.chatPeerRestricted===true}/>
             {data.staffTeamLifecycleEnabled&&data.productivityEnabled&&canManageMetadata&&!editing&&<NamedMentionPicker key={composerKeyScope}
               conversation={target} insert={token=>insertAtCaret(token+" ")}/>}
             {canManageMetadata&&!editing&&<button type="button" className={tools.smallButton} disabled={sending} onClick={()=>insertAtCaret("","","@channel ")}>@channel</button>}
+            </div>}
             {suggestions.length>0&&<div className="chat-mention-menu" role="listbox" id="mention-options" aria-label="Mention a participant">{suggestions.map((member,index)=><button type="button" role="option" id={`mention-option-${index}`} key={value(member,"id")} aria-selected={index===mentionIndex%suggestions.length} onMouseDown={event=>event.preventDefault()} onClick={()=>insertMention(member)}><span className="chat-avatar person">{initials(value(member,"name"))}</span><span>{member.name}</span></button>)}</div>}
             <label className="sr-only" htmlFor="message-composer">Message</label>
             <textarea id="message-composer" ref={editor} rows={2} value={body} maxLength={4000} placeholder={`Message ${current.title}…`}
@@ -726,8 +746,8 @@ export function Messages({data,actor,refresh}:{data:ChatData;actor:Viewer;refres
               onPaste={event=>{if(canAttach&&event.clipboardData.files.length){event.preventDefault();void uploadFiles(Array.from(event.clipboardData.files));}}}
               onSelect={event=>setCaret(event.currentTarget.selectionStart)} onKeyDown={composerKey} onBlur={()=>reportTyping(false)} disabled={sending||thread.chatPeerRestricted===true}/>
             <div className="chat-compose-bottom"><div className="chat-compose-tools">
-              {data.messageDocumentsEnabled&&current.kind!=="External"&&!editing&&<button type="button" className="chat-attach" onClick={()=>setDialog("attach")} disabled={!canAttach||uploading||attachments.length>=chatAttachmentLimit}>
-                <Icon name="file" size={17}/> {uploading?"Uploading…":"Attach files"}
+              {data.messageDocumentsEnabled&&current.kind!=="External"&&!editing&&<button type="button" className="chat-attach" aria-label={uploading?"Uploading files":"Attach files"} title="Attach files" onClick={()=>setDialog("attach")} disabled={!canAttach||uploading||attachments.length>=chatAttachmentLimit}>
+                <Icon name="attachment" size={16}/> <span className="chat-adaptive-tool-label">{uploading?"Uploading…":"Attach files"}</span>
               </button>}
               {data.messageDocumentsEnabled&&current.kind!=="External"&&!editing&&<ChatVoiceRecorder key={composerKeyScope}
                 disabled={!canAttach||uploading||attachments.length>=chatAttachmentLimit} onRecord={file=>void uploadFiles([file])}/>}
@@ -741,6 +761,25 @@ export function Messages({data,actor,refresh}:{data:ChatData;actor:Viewer;refres
       </>}
     </div>
 
+    {dialog==="messaging-tools"&&hasTools&&<ChatDialog title="Messaging tools" onClose={()=>setDialog("")}>
+      <div className="chat-tools-menu">
+        {(canDiscoverChannels||canDiscoverTeams||extras&&data.chatCalling||removedGroups.length>0||data.realtimeEnabled&&presencePrefs)&&<section>
+          <h3>Workspace</h3>
+          {canDiscoverChannels&&<button type="button" onClick={()=>setDialog("discover")}><Icon name="hash" size={17}/>Discover channels</button>}
+          {canDiscoverTeams&&<button type="button" onClick={()=>{setDiscoverTeam("");setDialog("discover-teams");}}><Icon name="users" size={17}/>Discover teams</button>}
+          {extras&&data.chatCalling&&<button type="button" onClick={()=>{setChannelTab("meetings");setTeamFilter("");setArchived(false);setDialog("");}}><Icon name="video" size={17}/>Meeting chats</button>}
+          {removedGroups.length>0&&<button type="button" onClick={()=>setDialog("removed-groups")}><Icon name="history" size={17}/>Removed groups</button>}
+          {data.realtimeEnabled&&presencePrefs&&<button type="button" onClick={()=>setDialog("presence")}><Icon name="user" size={17}/>{presencePrefs.statusEnabled?"Status and privacy":"Presence privacy"}</button>}
+        </section>}
+        {(isAdmin||data.communicationOversight||policy)&&<section>
+          <h3>Administration</h3>
+          {data.communicationOversight&&<button type="button" onClick={()=>setDialog("oversight")}><Icon name="users" size={17}/>Communication management</button>}
+          {policy&&<button type="button" onClick={()=>setDialog("policy")}><Icon name="settings" size={17}/>Messaging policy</button>}
+          {isAdmin&&<button type="button" onClick={()=>setDialog("requests")}><Icon name="users" size={17}/>Group requests{pending.length>0&&<b>{pending.length}</b>}</button>}
+          {canReviewReports&&<button type="button" onClick={()=>setDialog("reports")}><Icon name="shield" size={17}/>Message reports{Boolean(data.chatPendingReports)&&<b>{data.chatPendingReports}</b>}</button>}
+        </section>}
+      </div>
+    </ChatDialog>}
     {dialog==="attach"&&canAttach&&<ChatDialog title="Attach files" onClose={()=>setDialog("")}>
       <ChatDocumentPicker conversation={target} remaining={chatAttachmentLimit-attachments.length} onAdd={addFiles} onClose={()=>setDialog("")}/>
     </ChatDialog>}

@@ -1,5 +1,6 @@
 "use client";
 
+import { Icon } from "./brand";
 import { useEffect, useRef, useState } from "react";
 import { chatVoiceMaxSeconds, chatVoiceMime, chatVoiceRate, type ChatDocument } from "@/lib/walshken/chat-file-settings";
 import styles from "./chat-files.module.css";
@@ -111,7 +112,7 @@ export function ChatVoiceRecorder({disabled,onRecord}:{disabled?:boolean;onRecor
   }
 
   return <div className={styles.voiceCapture}>
-    {status==="idle"?<button type="button" className="chat-attach" disabled={disabled} onClick={()=>void start()}>Record voice note</button>:<>
+    {status==="idle"?<button type="button" className="chat-attach" aria-label="Record voice note" title="Record voice note" disabled={disabled} onClick={()=>void start()}><Icon name="microphone" size={16}/><span className="chat-adaptive-tool-label">Voice note</span></button>:<>
       {status==="recording"?<button type="button" className="chat-attach"
         onClick={()=>{if(active.current?.recorder?.state==="recording")active.current.recorder.stop();}}>Finish recording</button>:
         <span role="status">{status==="opening"?"Opening microphone…":"Preparing voice note…"}</span>}

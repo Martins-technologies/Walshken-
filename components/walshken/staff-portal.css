@@ -275,3 +275,40 @@
 @media(prefers-reduced-motion:reduce) {
   .staff-premium :is(.btn,.staff-sidebar),.staff-sign-in .btn {transition: none}
 }
+
+/* Messaging fills an application viewport while the conversation panes scroll. */
+.staff-messaging-page .workspace-body {
+  display: grid;
+  grid-template-rows: minmax(48px, auto) minmax(0, 1fr);
+  height: 100dvh;
+}
+
+.staff-premium.staff-messaging-page .workspace-bar {
+  height: 54px;
+  padding-inline: clamp(12px, 1.6vw, 24px);
+}
+
+.staff-premium.staff-messaging-page .workspace-main {
+  container: staff-message-frame / inline-size;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  padding: 12px clamp(10px, 1.45vw, 22px);
+}
+
+@media (max-width: 720px) {
+  .staff-messaging-page .workspace-body {
+    display: block;
+    min-height: 100dvh;
+    height: auto;
+  }
+
+  .staff-premium.staff-messaging-page .workspace-bar { height: 52px; padding-inline: 8px; }
+  .staff-premium.staff-messaging-page .workspace-main { padding: 7px 7px 9px; }
+}
+
+@media (min-width: 1021px) and (max-height: 530px) {
+  .staff-messaging-page .workspace-body { min-height: 475px; }
+}
