@@ -4,6 +4,7 @@ import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { POST } from "../app/api/staff-search/route.ts";
+import { GET as workspaceGet, POST as workspacePost } from "../app/api/workspace/[...parts]/route.ts";
 import { workspaceDatabase } from "../lib/walshken/database.ts";
 import { staffDirectoryPeople } from "../lib/walshken/staff-search-directory.ts";
 import { staffSearch } from "../lib/walshken/staff-search.ts";
@@ -21,6 +22,7 @@ for (const file of readdirSync(join(repo, "drizzle")).filter(file => file.endsWi
 writeFileSync(join(sandbox, "drizzle", "00000_roles.sql"), "CREATE ROLE anon; CREATE ROLE authenticated; CREATE ROLE walshken_production_app;");
 const migrations = [
   "20261122145905_staff_document_security.sql",
+  "20261123220736_messaging_document_references.sql",
   "20261122192455_employee_task_workflow.sql",
   "20261122203136_employee_attendance_shifts_timesheets.sql",
   "20261124192707_staff_readiness.sql",
@@ -29,7 +31,12 @@ const migrations = [
   "20261125232141_communication_directory_governance.sql",
   "20261126041500_project_assignments_and_deliverables.sql",
   "20261201110000_custom_staff_roles.sql",
+  "20261130200000_staff_chat_realtime.sql",
+  "20261201111500_chat_document_uploads.sql",
   "20261201112000_staff_chat_extras.sql",
+  "20261201020000_staff_chat_productivity.sql",
+  "20261201020500_staff_team_lifecycle.sql",
+  "20261201113500_staff_chat_multiple_attachments.sql",
 ];
 for (const [index, file] of migrations.entries()) {
   copyFileSync(join(repo, "supabase", "migrations", file), join(sandbox, "drizzle", `${1000 + index}_${file}`));
@@ -38,6 +45,8 @@ process.chdir(sandbox);
 Object.assign(process.env, {
   WALSHKEN_STAFF_READINESS_ENABLED: "1", WALSHKEN_STAFF_CHAT_EXTRAS_ENABLED: "1", WALSHKEN_MANAGEMENT_COMMS_ENABLED: "1",
   WALSHKEN_TASKS_ENABLED: "1", WALSHKEN_TASK_DATASET: "preview", WALSHKEN_PROJECT_LIFECYCLE_ENABLED: "1", WALSHKEN_DOCUMENTS_ENABLED: "1",
+  WALSHKEN_MESSAGE_DOCUMENTS_ENABLED: "1", WALSHKEN_STAFF_CHAT_PRODUCTIVITY_ENABLED: "1",
+  WALSHKEN_MANAGEMENT_TEAMS_ENABLED: "1", WALSHKEN_STAFF_TEAM_LIFECYCLE_ENABLED: "1",
 });
 const site = "https://staff.walshken.test";
 const db = workspaceDatabase();
@@ -138,15 +147,15 @@ for (const [id, title, employee, remove] of [["meeting-visible", "Orchid Meeting
   await write("INSERT INTO meeting_members(id,meeting_id,employee_id,removed_at) VALUES(?,?,?,?)", id + "-member", id, employee, remove);
 }
 
-async function search(actor, { query = "Orchid", scope = "all", status = 200, origin = site } = {}) {
+async function search(actor, { query = "Orchid", scope = "all", status = 200, origin = site, full = false, ...filters } = {}) {
   const response = await POST(new Request(site + "/api/staff-search", {
     method: "POST", headers: { "Content-Type": "application/json", origin, ...(actor ? { cookie: "walshken_session=" + actor.token } : {}) },
-    body: JSON.stringify({ query, scope }),
+    body: JSON.stringify({ query, scope, ...filters }),
   }));
   const body = await response.json();
   assert.equal(response.status, status, JSON.stringify(body));
   assert.equal(response.headers.get("cache-control"), "no-store");
-  return body.results;
+  return full ? body : body.results;
 }
 await search(null, { status: 401 });
 await search(staff, { origin: "https://other.example.test", status: 403 });
@@ -177,6 +186,91 @@ for (const actor of [admin, departmentAdmin, hr, manager, outsider, other]) {
 const denied = { ...(await actorFor(db, staff.token)), workspaceRules: ["announcements", "direct", "channels", "files", "directory", "projects", "tasks", "teams", "meetings"].map(feature => ({ feature, action: "view", effect: "deny" })) };
 assert.deepEqual((await staffSearch(db, denied, "Orchid", "all")).map(row => row.id).sort(), ["c-group", "m-group"]);
 assert.deepEqual(await staffSearch(db, { ...(await actorFor(db, staff.token)), workspaceRules: [{ feature: "video", action: "view", effect: "deny" }] }, "Orchid", "meetings"), []);
+const staffActor = await actorFor(db, staff.token);
+await write("INSERT INTO staff_unit_memberships(org_id,employee_id,unit_id,created_by,created_at) VALUES(?,?,?,?,?)", org, peer.id, "visible-team", admin.id, now);
+await write("INSERT INTO project_assignments(id,org_id,project_id,employee_id,assigned_by,assigned_at) VALUES('p-peer-assigned',?,?,?,?,?)", org, "p-visible", peer.id, admin.id, now);
+assert.deepEqual((await staffDirectoryPeople(db, staffActor, "Orchid Team", 10)).map(row => row.id), [peer.id]);
+assert.deepEqual((await staffDirectoryPeople(db, staffActor, "Orchid Assigned Project", 10)).map(row => row.id), [peer.id]);
+assert.deepEqual(await staffDirectoryPeople(db, staffActor, "Orchid Private Project", 10), []);
+
+const context = (...parts) => ({ params: Promise.resolve({ parts }) });
+function workspaceRequest(path, actor, input) {
+  const headers = { cookie: "walshken_session=" + actor.token };
+  if (!input) return new Request(site + "/api/workspace/" + path, { headers });
+  return new Request(site + "/api/workspace/" + path, {
+    method: "POST", headers: { ...headers, origin: site, "content-type": "application/json" }, body: JSON.stringify(input),
+  });
+}
+const profile = await workspaceGet(workspaceRequest("view/directory?employee=peer", staff), context("view", "directory"));
+assert.equal(profile.status, 200);
+const profileData = await profile.json();
+assert.equal(profileData.rows[0].name, "Orchid Teammate");
+assert.equal(profileData.rows[0].employee_no, null, "Coworker ID is restricted to delegated directory information");
+assert.equal(profileData.directory.canMessage, true);
+const picked = async (employee) => {
+  const response = await workspacePost(workspaceRequest("messages/people", staff, { employee }), context("messages", "people"));
+  assert.equal(response.status, 200);
+  return (await response.json()).rows;
+};
+assert.deepEqual((await picked(peer.id)).map(row => row.id), [peer.id]);
+assert.deepEqual(await picked(hidden.id), []);
+assert.deepEqual(await picked(other.id), []);
+await write(`INSERT INTO staff_action_permissions(id,org_id,principal_type,principal_id,scope_type,scope_id,action,effect,created_by,created_at)
+  VALUES('deny-direct-in',?,'employee',?,'employee',?,'communication.direct','deny',?,?)`,org,peer.id,staff.id,admin.id,now);
+assert.deepEqual(await picked(peer.id), [], "A target’s direct-message denial applies to exact recipient lookup");
+const restricted = await workspaceGet(workspaceRequest("view/directory?employee=peer", staff), context("view", "directory"));
+assert.equal((await restricted.json()).directory.canMessage, false);
+await write("DELETE FROM staff_action_permissions WHERE id='deny-direct-in'");
+for (const person of [peer, hidden]) {
+  await write("INSERT INTO staff_avatars(employee_id,mime,content,updated_at) VALUES(?,'image/png',decode(?,'hex'),?)",
+    person.id,"89504e470d0a1a0a",now);
+}
+const avatar = await workspaceGet(workspaceRequest("view/directory?photo=peer", staff), context("view", "directory"));
+assert.equal(avatar.status, 200);
+assert.equal(avatar.headers.get("cache-control"), "private, no-store");
+assert.equal(Buffer.from(await avatar.arrayBuffer()).toString("hex"), "89504e470d0a1a0a");
+assert.equal((await workspaceGet(workspaceRequest("view/directory?photo=hidden", staff), context("view", "directory"))).status, 404);
+await write("INSERT INTO units(id,org_id,kind,name) VALUES('discovery-team',?,'Team','Browseable Team')",org);
+await write(`INSERT INTO staff_team_lifecycle(org_id,team_id,visibility,updated_by,updated_at)
+  VALUES(?,'discovery-team','Discoverable',?,?)`,org,admin.id,now);
+assert.deepEqual((await search(staff, { query: "Browseable", scope: "teams" })).map(row => row.href),
+  ["/staff/messages?discoverTeam=discovery-team"]);
+assert.deepEqual(await staffDirectoryPeople(db, staffActor, "Browseable Team", 10), []);
+await write("UPDATE staff_team_lifecycle SET archived_at=? WHERE team_id='discovery-team'",now);
+assert.deepEqual(await search(staff, { query: "Browseable", scope: "teams" }), []);
+
+await write("UPDATE messages SET document_id=? WHERE id='m-group'", "d-visible");
+await message("m-filtered", "c-group", "Precise Filter Keyword", peer.id);
+await message("m-filtered-other", "c-group", "Precise Filter Keyword", staff.id);
+await message("m-filtered-denied", "c-private", "Precise Filter Keyword", outsider.id);
+await write("INSERT INTO staff_chat_mentions(org_id,employee_id,conversation_id,message_id,created_at) VALUES(?,?,?,?,?)", org, staff.id, "c-group", "m-filtered", now);
+const day = new Intl.DateTimeFormat("en-CA", { timeZone: staffActor.time_zone, year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(now));
+const before = new Intl.DateTimeFormat("en-CA", { timeZone: staffActor.time_zone, year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(Date.now() - 86_400_000));
+assert.deepEqual((await search(staff, { query: "", sender: "Orchid Teammate", from: day, to: day, mentionsMe: true })).map(row => row.id), ["m-filtered"]);
+assert.deepEqual(await search(staff, { query: "Precise Filter", to: before }), []);
+assert.deepEqual((await search(staff, { query: "", scope: "groups", attachment: true })).map(row => row.id), ["m-group"]);
+await message("m-second-attachment", "c-group", "Attachment visibility test", peer.id);
+await write("INSERT INTO staff_chat_message_attachments(org_id,conversation_id,message_id,document_id,position) VALUES(?,?,?,?,2)", org, "c-group", "m-second-attachment", "d-visible");
+assert.deepEqual((await search(staff, { query: "Attachment visibility", attachment: true })).map(row => row.id), ["m-second-attachment"]);
+await write("UPDATE doc_entries SET revoked_at=? WHERE id='d-visible'", now);
+assert.deepEqual(await search(staff, { query: "", scope: "groups", attachment: true }), []);
+await write("UPDATE doc_entries SET revoked_at=NULL WHERE id='d-visible'");
+await search(staff, { from: day, to: before, status: 400 });
+await search(staff, { attachment: "true", status: 400 });
+await search(staff, { page: 0, status: 400 });
+for (let index = 0; index < 23; index++) {
+  await message(`pagination-${String(index).padStart(2,"0")}`, "c-group", "Paging Fixture", peer.id);
+}
+const firstPage = await search(staff, { query: "Paging Fixture", scope: "groups", full: true });
+const secondPage = await search(staff, { query: "Paging Fixture", scope: "groups", page: 2, full: true });
+assert.equal(firstPage.results.length, 20);
+assert.equal(firstPage.hasMore, true);
+assert.equal(secondPage.results.length, 3);
+assert.equal(secondPage.hasMore, false);
+assert.ok(secondPage.results.every(row => !firstPage.results.some(seen => seen.id === row.id)));
+assert.equal((await search(staff, { query: "Paging Fixture", full: true })).hasMore, true);
+assert.equal((await search(staff, { query: "Paging Fixture", page: 2, full: true })).results.length, 8);
+
 await write("DELETE FROM conversation_members WHERE conversation_id='c-group' AND employee_id=?", staff.id);
 assert.deepEqual(await search(staff, { scope: "groups" }), []);
 assert.deepEqual(await search(staff, { scope: "files" }), []);
@@ -186,4 +280,4 @@ assert.deepEqual(await search(staff, { scope: "channels" }), []);
 assert.deepEqual(await search(staff, { scope: "announcements" }), []);
 process.env.WALSHKEN_REQUIRE_STAFF_MFA = "1";
 await search(staff, { status: 403 });
-console.log("PASS workspace search categories, all six staff roles, tenant and membership boundaries, feature denials, ACL revocation, retention, directory privacy, and authenticated no-cache API");
+console.log("PASS paginated staff search, sender/date/attachment/mentions filters, directory team/project discovery, private profile and chat links, and role/tenant/access boundaries");

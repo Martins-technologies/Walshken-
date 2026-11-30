@@ -1,4 +1,5 @@
 "use client";
+import { StaffBackgroundNotifications } from "./staff-background-notifications";
 import {ClientCasework} from "./client-casework";
 import {ProjectsWorkspace,type ProjectsData} from "./projects";
 import {StaffPrivacy,type PrivacyData} from "./staff-privacy";
@@ -14,6 +15,7 @@ import {WorkforceWorkspace} from "./workforce";
 import { TaskWorkspace } from "./tasks";
 import { StaffSecurity } from "./staff-security";
 import { StaffDesktopNotificationSettings, staffNotificationLink, staffNotificationRead } from "./staff-notifications";
+import { StaffDirectory, type StaffDirectoryData } from "./staff-directory";
 
 import { useCallback, useEffect, useState } from "react";
 import { countryName, roleNames, taskStatuses, type Role } from "@/lib/walshken/catalog";
@@ -23,12 +25,15 @@ import type { Viewer } from "./workspace";
 import { ActionForm, api, dateText, Disclosure, Empty, hours, initials, money, options, Panel, Quick, Status, Table, value, type Field, type RecordRow } from "./ui";
 
 export type ViewData = {clientBilling?:boolean;staffIdentity?:boolean;
+  chatCalling?:{audio:boolean;video:boolean};
   roleWorkspace?:import("./workspace-role-manager").WorkspaceRoleData|null;
   directoryTarget?:boolean;
+  directory?:StaffDirectoryData;
   managedProjects?:boolean;
   unreadUpdates?:number; managedWorktime?:boolean;
   management?:{people?:RecordRow|null;attendance?:RecordRow|null;work?:RecordRow|null;security?:RecordRow|null}|null;
   notificationEmail?:{enabled:boolean;revision:number;providerConfigured:boolean;canReceiveEmail:boolean;deliveries:RecordRow[]}|null;
+  notificationPage?:{page:number;filter:"all"|"unread";next:boolean;unread:number};
   privacy?:boolean;events?:RecordRow[];categories?:readonly string[];actorId?:string;canManage?:boolean;canExport?:boolean;canDispose?:boolean;
   retention?:import("./retention-management").RetentionData|null;
   scanRequired?:boolean;
@@ -300,26 +305,40 @@ export function WorkspaceViews({section,actor,allowed,data,refresh,setQuery}:{se
   if(section==="projects")return <Panel title="Projects">{manages(actor)&&<Disclosure title="Create project"><ActionForm path="projects/add" fields={[field("name","Project name"),field("description","Description","textarea",false)]} submit="Create project" refresh={refresh}/></Disclosure>}
     <Table rows={rows} columns={[column("name","Project"),column("description","Description"),column("tasks","Tasks"),statusColumn]} empty="No projects assigned"/></Panel>;
   if(section==="calls")return <Calls actor={actor} data={data} refresh={refresh}/>;
-  if(section==="directory")return <Panel title="People in your workspace" action={data.directoryTarget&&<a className="btn btn-outline btn-small" href="/staff/directory">Show all teammates</a>}>
-    {rows.length?<div className="people-grid">{rows.map((row)=><div className="person-card" key={value(row,"id")}><span className="avatar">{initials(value(row,"name"))}</span><div><strong>{row.name}</strong><small>{row.title||row.department||"Walshken staff"}</small></div></div>)}</div>:<Empty icon="users" title="No teammates in your scope"/>}
-  </Panel>;
-  if(section==="notifications")return <>
-    <Panel title="Recent notifications" action={rows.some((row)=>!row.read_at)&&<Quick path="notifications/read" refresh={refresh} onDone={staffNotificationRead}>Mark all as read</Quick>}>
+  if(section==="directory")return <StaffDirectory rows={rows} target={Boolean(data.directoryTarget)}
+    data={data.directory??{query:"",page:1,hasMore:false,canMessage:false}}/>;
+  if(section==="notifications"){
+    const page=data.notificationPage;
+    const setInbox=(next:number,status=page?.filter??"all")=>setQuery(new URLSearchParams({page:String(next),status}).toString());
+    return <>
+    <Panel title="Staff notifications" action={Boolean(page?.unread ?? rows.some(row=>!row.read_at))&&
+      <Quick path="notifications/read" refresh={refresh} onDone={()=>{setInbox(1);staffNotificationRead();}}>Mark all as read</Quick>}>
+      {page&&<div className="row-actions" aria-label="Notification filters">
+        <button type="button" className="btn btn-outline btn-small" aria-pressed={page.filter==="all"} onClick={()=>setInbox(1,"all")}>All</button>
+        <button type="button" className="btn btn-outline btn-small" aria-pressed={page.filter==="unread"} onClick={()=>setInbox(1,"unread")}>Unread ({page.unread})</button>
+      </div>}
       {rows.length?<div className="staff-inbox-list">{rows.map((row)=><div className="staff-inbox-row" key={value(row,"id")}>
         <a href={staffNotificationLink(value(row,"href"))}><span className="icon-tile"><Icon name="bell" size={16}/></span>
           <span><strong>{row.title}</strong><small>{row.body} · {dateText(row.created_at,true,actor.timeZone)}</small></span>
         </a>
         {!row.read_at&&<div className="staff-inbox-actions"><Status>New</Status><Quick path="notifications/read" data={{id:row.id}} refresh={refresh} onDone={staffNotificationRead}>Mark as read</Quick></div>}
-      </div>)}</div>:<Empty icon="bell" title="You’re all caught up"/>}
+      </div>)}</div>:<Empty icon="bell" title={page?.page&&page.page>1?"No notifications on this page":"You’re all caught up"}/>}
+      {page&&(page.page>1||page.next)&&<nav className="row-actions" aria-label="Notification pages">
+        <button type="button" className="btn btn-outline btn-small" disabled={page.page<=1} onClick={()=>setInbox(page.page-1)}>Previous</button>
+        <span>Page {page.page}</span>
+        <button type="button" className="btn btn-outline btn-small" disabled={!page.next} onClick={()=>setInbox(page.page+1)}>Next</button>
+      </nav>}
     </Panel>
     <StaffDesktopNotificationSettings employeeId={actor.id}/>
+    <StaffBackgroundNotifications/>
     {data.notificationEmail&&<Panel title="Email notifications" note="New updates can send a sign-in link to your work email. Sensitive details remain inside the workspace.">
       {(data.notificationEmail.canReceiveEmail || data.notificationEmail.enabled)&&<ActionForm key={data.notificationEmail.revision} path="notifications/preferences" fields={[{name:"enabled",label:"Email me about new workspace updates",type:"checkbox",value:data.notificationEmail.enabled?1:0}]} extra={{revision:data.notificationEmail.revision}} submit="Save email preference" refresh={refresh} reset={false}/>}
       {!data.notificationEmail.canReceiveEmail&&<p className="form-note">A work email address is required for email alerts.</p>}
       {!data.notificationEmail.providerConfigured&&<p className="form-note">Email delivery is awaiting the administrator’s verified sender configuration. Your in-app notifications remain available.</p>}
       {data.notificationEmail.deliveries.length>0&&<Disclosure title="Recent email activity"><Table rows={data.notificationEmail.deliveries.map((row)=>({...row,status:row.status==="Sent"?"Accepted":row.status}))} columns={[dateColumn("created_at","Created"),statusColumn,column("attempts","Attempts")]} empty="No email activity"/><p className="form-note">Accepted means the provider received the request. Delivered is confirmed by the email service.</p></Disclosure>}
     </Panel>}
-  </>;
+    </>;
+  }
   if(section==="salary")return <Panel title="Approved payroll records" note="Your approved payroll records are private to your account and authorized payroll staff.">
     <Table rows={rows} columns={[dateColumn("starts_on","Period start"),dateColumn("ends_on","Period end"),durationColumn("payable_seconds","Payable hours"),
       {key:"gross_cents",title:"Gross",render:(row)=>money(row.gross_cents,value(row,"currency"))},statusColumn]} empty="No approved records"/>

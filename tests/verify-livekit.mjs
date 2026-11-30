@@ -3,7 +3,7 @@ import { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { GET, POST } from "../app/api/workspace/[...parts]/route.ts";
-import { createHmac, createHash, randomBytes } from "node:crypto";
+import { createHmac, createHash, randomBytes, randomUUID } from "node:crypto";
 
 const sandbox = mkdtempSync(join(tmpdir(), "walshken-route-test-"));
 symlinkSync(join(process.cwd(), "drizzle"), join(sandbox, "drizzle"), "dir");
@@ -15,7 +15,8 @@ const invitationMigration="20261126045000_management_meeting_invitations.sql";
 copyFileSync(join(process.cwd(),"supabase","migrations",invitationMigration),join(migrations,invitationMigration));
 const reminderMigration="20261126091500_staff_meeting_internal_reminders.sql";
 copyFileSync(join(process.cwd(),"supabase","migrations",reminderMigration),join(migrations,reminderMigration));
-for(const migration of ["20261127090000_client_identity.sql","20261201000050_communication_email_delivery.sql"])
+for(const migration of ["20261127090000_client_identity.sql","20261201000050_communication_email_delivery.sql",
+  "20261201112500_staff_instant_call_responses.sql","20261201123000_staff_meeting_chat.sql"])
   copyFileSync(join(process.cwd(),"supabase","migrations",migration),join(migrations,migration));
 process.chdir(sandbox);
 process.on("exit", () => rmSync(sandbox, { recursive: true, force: true }));
@@ -309,6 +310,47 @@ const {verifyMeetingRecording}=await import('./verify-meeting-recording.mjs');
 await verifyMeetingRecording({db,request,admin,staff,staffId,adminId,values,participants,emit,egresses});
 const {verifyExternalMeetingInvitations}=await import("./verify-meeting-invitations.mjs");
 await verifyExternalMeetingInvitations({db,request,admin,staff,staffId,adminId,values,participants,emit,settings,TokenVerifier,encryptSettings,origin});
+process.env.WALSHKEN_STAFF_INSTANT_CALLS = "1";
+process.env.WALSHKEN_MEETING_CHAT_ENABLED = "1";
+const direct = (await request("messages/create",201,admin,{kind:"Direct",members:[staffId]})).id;
+await request("calls/start-from-chat",403,guest,{conversation:direct,mode:"Audio"});
+const instant = (await request("calls/start-from-chat",201,admin,{conversation:direct,mode:"Audio",members:[guestId]})).id;
+assert.deepEqual((await request("meeting/"+instant,200,admin)).members.map(row=>row.id).sort(),[adminId,staffId].sort(),
+  "A chat call must use its authorized roster and ignore caller-supplied participant overrides");
+const meetingChat = (await request("calls/meeting-chat",200,admin,{id:instant})).conversation;
+await request("calls/meeting-chat",404,staff,{id:instant});
+await request("conversation/"+meetingChat,404,staff);
+delete process.env.WALSHKEN_STAFF_INSTANT_CALLS;
+await request("calls/meeting-chat",404,staff,{id:instant});
+await request("conversation/"+meetingChat,404,staff);
+process.env.WALSHKEN_STAFF_INSTANT_CALLS = "1";
+await request("calls/accept",200,staff,{id:instant});
+assert.equal((await request("calls/meeting-chat",200,staff,{id:instant})).conversation,meetingChat);
+await request("messages/send",201,staff,{conversation:meetingChat,body:"Meeting-only discussion"});
+assert.equal((await request("conversation/"+meetingChat,200,admin)).rows[0].body,"Meeting-only discussion");
+await request("messages/member",403,admin,{conversation:meetingChat,employee:guestId,operation:"add"});
+await request("conversation/"+meetingChat,404,guest);
+await request("calls/remove",200,admin,{id:instant,employee:staffId});
+await request("conversation/"+meetingChat,404,staff);
+await request("messages/send",404,staff,{conversation:meetingChat,body:"This must not be sent"});
+delete process.env.WALSHKEN_MEETING_CHAT_ENABLED;
+await request("conversation/"+meetingChat,404,admin);
+process.env.WALSHKEN_MEETING_CHAT_ENABLED = "1";
+await db.prepare("DELETE FROM meeting_members WHERE meeting_id=?",[instant]).run();
+await db.prepare("DELETE FROM meetings WHERE id=?",[instant]).run();
+assert.equal((await db.prepare("SELECT meeting_id FROM conversations WHERE id=?",[meetingChat]).first()).meeting_id,null);
+await request("conversation/"+meetingChat,404,admin);
+const coworkerId = randomUUID();
+await db.prepare(`INSERT INTO employees(id,org_id,employee_no,name,email,role,department_id)
+  VALUES(?,'walshken',?,'Call QA teammate',?,'employee',?)`,[coworkerId,coworkerId,coworker.email,department]).run();
+const group = (await request("messages/create",201,admin,{kind:"Group",title:"Call QA group",members:[staffId,coworkerId]})).id;
+const instantVideo = (await request("calls/start-from-chat",201,admin,{conversation:group,mode:"Video"})).id;
+const videoDetail = await request("meeting/"+instantVideo,200,admin);
+assert.equal(videoDetail.meeting.mode,"Video");
+assert.deepEqual(videoDetail.members.map(row=>row.id).sort(),[adminId,staffId,coworkerId].sort());
+delete process.env.WALSHKEN_MEETING_CHAT_ENABLED;
+delete process.env.WALSHKEN_STAFF_INSTANT_CALLS;
+console.log("PASS direct and group chat calls, meeting chat membership and revocation, parent disposal, and disabled flag isolation");
 assert.ok(providerCalls>0);
 process.env.WALSHKEN_INTEGRATION_KEY_V2=randomBytes(32).toString('base64');
 await request('integrations/migrate-encryption',409,admin,{password:admin.password,code:adminMfa.recoveryCodes[0]});

@@ -11,6 +11,9 @@ for(const name of readdirSync(join(process.cwd(),"drizzle")))if(name.endsWith(".
 copyFileSync(join(process.cwd(),"supabase/migrations/20261122145905_staff_document_security.sql"),join(sandbox,"drizzle/0010_documents.sql"));
 copyFileSync(join(process.cwd(),"supabase/migrations/20261123220736_messaging_document_references.sql"),join(sandbox,"drizzle/0011_message_documents.sql"));
 copyFileSync(join(process.cwd(),"supabase/migrations/20261201111500_chat_document_uploads.sql"),join(sandbox,"drizzle/0012_chat_uploads.sql"));
+copyFileSync(join(process.cwd(),"supabase/migrations/20261125231710_staff_unit_memberships.sql"),join(sandbox,"drizzle/0012a_staff_units.sql"));
+copyFileSync(join(process.cwd(),"supabase/migrations/20261130200000_staff_chat_realtime.sql"),join(sandbox,"drizzle/0013_chat_lineage.sql"));
+copyFileSync(join(process.cwd(),"supabase/migrations/20261201113500_staff_chat_multiple_attachments.sql"),join(sandbox,"drizzle/0014_chat_attachments.sql"));
 writeFileSync(join(sandbox,"drizzle/00000_test_roles.sql"),"CREATE ROLE anon; CREATE ROLE authenticated;");
 const repository=process.cwd();
 process.chdir(sandbox);
@@ -344,6 +347,79 @@ await post('access',{id:draft.id,purpose:'print'},403,staff);
 await request('messages/forward',403,admin,{conversation:privateGroup,destination:dm,id:sharedDraft.id});
 const draftToken='?token='+encodeURIComponent(viewedDraft.token)+'&page=1';
 await documentRequest('content',200,staff,undefined,draftToken);
+const firstFile=await request('messages/document-upload',201,admin,file('first-private-attachment.png',png,{conversation:dm}));
+const secondFile=await request('messages/document-upload',201,admin,file('second-private-attachment.png',png,{conversation:dm}));
+const sharedContent=conversation=>'messages/shared-content?conversation='+encodeURIComponent(conversation);
+await request(sharedContent(dm),401);
+await request(sharedContent(dm),404,coworker);
+await request('messages/send',400,admin,{conversation:dm,documents:[firstFile.id,firstFile.id]});
+await request('messages/send',400,admin,{conversation:dm,documents:[firstFile.id,secondFile.id,'third','fourth','fifth','sixth']});
+await request('messages/send',404,admin,{conversation:dm,documents:[firstFile.id,'unknown-document']});
+await post('access',{id:firstFile.id,purpose:'view'},403,staff);
+const sharedBatch=await request('messages/send',201,admin,{
+  conversation:dm,
+  documents:[firstFile.id,secondFile.id],
+  body:"Review https://example.com/docs?item=4 and [unsafe](https://user:password@elsewhere.test/) before proceeding.",
+});
+const batchTimeline=await request('conversation/'+dm,200,staff);
+assert.deepEqual(batchTimeline.attachments[sharedBatch.id],[
+  {id:firstFile.id,name:firstFile.name},{id:secondFile.id,name:secondFile.name},
+]);
+assert.equal(batchTimeline.rows.find(row=>row.id===sharedBatch.id).attachment_id,firstFile.id);
+const shared=await request(sharedContent(dm),200,staff);
+assert.deepEqual(shared.documents.filter(file=>file.message===sharedBatch.id).map(file=>file.id),[firstFile.id,secondFile.id]);
+assert.deepEqual(shared.links.filter(link=>link.message===sharedBatch.id).map(link=>link.url),['https://example.com/docs?item=4']);
+await post('access',{id:secondFile.id,purpose:'view'},403,coworker);
+const secondView=await post('access',{id:secondFile.id,purpose:'view'},200,staff);
+await request('messages/delete',200,admin,{conversation:dm,id:sharedBatch.id});
+await documentRequest('content',403,staff,undefined,'?token='+encodeURIComponent(secondView.token));
+assert.ok(!(await request(sharedContent(dm),200,staff)).documents.some(file=>file.id===secondFile.id));
+assert.ok(!(await request(sharedContent(dm),200,staff)).links.some(link=>link.message===sharedBatch.id));
+await request('messages/forward',404,admin,{conversation:dm,destination:privateGroup,id:sharedBatch.id});
+const referenceNames=['first-allowed-reference.png','second-allowed-reference.png'];
+const references=[];
+for(const name of referenceNames) {
+  const document=(await post('upload',file(name,png),201)).id;
+  await rule('document',document,'employee',staffId,['view','forward']);
+  await rule('document',document,'employee',coworkerId,['view']);
+  references.push(document);
+}
+const referenceMessage=await request('messages/send',201,admin,{conversation:dm,documents:references});
+await request('messages/forward',201,staff,{conversation:dm,destination:privateGroup,id:referenceMessage.id});
+const forwardedTimeline=await request('conversation/'+privateGroup,200,coworker);
+const forwardedBatch=forwardedTimeline.rows.findLast(row=>row.forwarded&&row.attachment_id===references[0]);
+assert.deepEqual(forwardedTimeline.attachments[forwardedBatch.id],references.map((id,index)=>({id,name:referenceNames[index]})));
+await rule('document',references[1],'employee',coworkerId,['view'],'deny');
+const restrictedShared=await request(sharedContent(privateGroup),200,coworker);
+assert.ok(restrictedShared.documents.some(file=>file.id===references[0]));
+assert.ok(!restrictedShared.documents.some(file=>file.id===references[1]));
+await request('messages/forward',403,staff,{conversation:dm,destination:privateGroup,id:referenceMessage.id});
+console.log('PASS atomic multi-file sends, shared file and link visibility, unsafe link rejection, and deletion revoking later attachment access');
+const audioRate=16000,samples=8000,wav=Buffer.alloc(44+samples*2);
+wav.write('RIFF',0);wav.writeUInt32LE(wav.length-8,4);wav.write('WAVEfmt ',8);wav.writeUInt32LE(16,16);
+wav.writeUInt16LE(1,20);wav.writeUInt16LE(1,22);wav.writeUInt32LE(audioRate,24);wav.writeUInt32LE(audioRate*2,28);
+wav.writeUInt16LE(2,32);wav.writeUInt16LE(16,34);wav.write('data',36);wav.writeUInt32LE(samples*2,40);
+for(let sample=0;sample<samples;sample++)wav.writeInt16LE(Math.round(3000*Math.sin(sample*2*Math.PI*440/audioRate)),44+sample*2);
+await request('messages/document-upload',400,admin,file('disguised.wav',png,{conversation:dm}));
+const voice=await request('messages/document-upload',201,admin,file('voice-note.wav',wav,{conversation:dm}));
+assert.equal(voice.mime,'audio/wav');
+assert.equal(voice.name,'Voice note');
+await post('access',{id:voice.id,purpose:'view'},403,staff);
+const voiceMessage=await request('messages/send',201,admin,{conversation:dm,documents:[voice.id]});
+assert.deepEqual((await request('conversation/'+dm,200,staff)).attachments[voiceMessage.id],[{
+  id:voice.id,name:'Voice note',mime:'audio/wav',
+}]);
+await post('access',{id:voice.id,purpose:'download'},403,staff);
+await post('access',{id:voice.id,purpose:'print'},403,admin);
+const voiceAccess=await post('access',{id:voice.id,purpose:'view'},200,staff);
+const voiceToken='?token='+encodeURIComponent(voiceAccess.token);
+const played=await documentRequest('content',200,staff,undefined,voiceToken);
+assert.equal(played.headers.get('content-type'),'audio/wav');
+assert.deepEqual(played.data,wav);
+await documentRequest('content',403,coworker,undefined,voiceToken);
+await request('messages/delete',200,admin,{conversation:dm,id:voiceMessage.id});
+await documentRequest('content',403,staff,undefined,voiceToken);
+console.log('PASS bounded voice format validation, private playback, session binding, and revocation');
 delete process.env.WALSHKEN_CHAT_DOCUMENT_UPLOADS_ENABLED;
 await documentRequest('content',200,staff,undefined,draftToken);
 await request('messages/member',200,admin,{conversation:privateGroup,employee:staffId,operation:'remove'});

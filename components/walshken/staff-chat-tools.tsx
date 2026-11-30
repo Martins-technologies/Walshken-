@@ -1,17 +1,43 @@
 "use client";
 
-import { Fragment, useEffect, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { Icon } from "./brand";
 import { ActionForm, api, dateText, options, Quick, value, type RecordRow } from "./ui";
 import styles from "./staff-chat-tools.module.css";
+
+export function ChatDialog({title,onClose,children,className,dismissible=true}:{title:string;onClose:()=>void;children:ReactNode;className?:string;dismissible?:boolean}) {
+  const dialog=useRef<HTMLDialogElement>(null);
+  const heading=useId();
+  useEffect(()=>{
+    const previous=document.activeElement instanceof HTMLElement?document.activeElement:null;
+    const node=dialog.current;
+    node?.showModal();
+    node?.querySelector<HTMLElement>("[data-dialog-initial-focus]")?.focus();
+    return()=>{
+      node?.close();
+      if(previous?.isConnected)previous.focus({preventScroll:true});
+    };
+  },[]);
+  return <dialog ref={dialog} className={className ? `chat-dialog ${className}` : "chat-dialog"} aria-labelledby={heading} onCancel={event=>{
+    event.preventDefault();
+    if(dismissible)onClose();
+  }} onClick={event=>{
+    if(!dismissible||event.target!==event.currentTarget)return;
+    const {left,top,right,bottom}=event.currentTarget.getBoundingClientRect();
+    if(event.clientX<left||event.clientX>right||event.clientY<top||event.clientY>bottom)onClose();
+  }}>
+    <div className="chat-dialog-heading"><h2 id={heading}>{title}</h2><button type="button" className="icon-button" aria-label="Close dialog" disabled={!dismissible} onClick={onClose}><Icon name="close"/></button></div>
+    {children}
+  </dialog>;
+}
 
 export const chatAvatarNames=[
   ["initials","Initials"],["group","People"],["work","Work"],["notice","Announcement"],["project","Project"],["shield","Private"],
 ] as const;
 const avatarIcons:Record<string,string>={group:"users",work:"briefcase",notice:"bell",project:"project",shield:"shield"};
 const reportCategories=["Harassment","Confidential information","Spam","Other"];
-const inlinePattern=/(\[[^\]\n]{1,120}\]\(https?:\/\/[^\s()]+\)|https?:\/\/[^\s<>{}\[\]]+|\*\*[^*\n]+\*\*|~~[^~\n]+~~|\+\+[^+\n]+\+\+|`[^`\n]+`|\*[^*\n]+\*|@[\p{L}\p{N}][\p{L}\p{N}_.-]{0,30})/giu;
-const plainPattern=/(https?:\/\/[^\s<>{}\[\]]+|@[\p{L}\p{N}][\p{L}\p{N}_.-]{0,30})/giu;
+const inlinePattern=/(\[[^\]\n]{1,120}\]\(https?:\/\/[^\s()]+\)|https?:\/\/[^\s<>{}\[\]]+|\*\*[^*\n]+\*\*|~~[^~\n]+~~|\+\+[^+\n]+\+\+|`[^`\n]+`|\*[^*\n]+\*|@\{(?:Team|Department|Group): [^{}\r\n]{1,100}\}|@[\p{L}\p{N}][\p{L}\p{N}_.-]{0,30})/giu;
+const plainPattern=/(https?:\/\/[^\s<>{}\[\]]+|@\{(?:Team|Department|Group): [^{}\r\n]{1,100}\}|@[\p{L}\p{N}][\p{L}\p{N}_.-]{0,30})/giu;
 
 export function ChatAvatar({appearance,title,fallback}:{appearance:string;title:string;fallback:string}){
   if(appearance==="initials")return <>{title.split(/\s+/).slice(0,2).map(token=>token.slice(0,1)).join("").toUpperCase().slice(0,2)||"#"}</>;
@@ -50,6 +76,9 @@ function inline(text:string,formatted:boolean){
       else if(/^https?:\/\//i.test(value)){
         const address=value.replace(/[)!?.,;:]+$/,"");
         rendered=<>{renderedLink(address,address)}{value.slice(address.length)}</>;
+      }else if(value.startsWith("@{")){
+        const [kind,...name]=value.slice(2,-1).split(": ");
+        rendered=<mark className={styles.mention} title={kind}>{"@"+name.join(": ")}</mark>;
       }else if(value.startsWith("@"))rendered=<mark className={styles.mention}>{value}</mark>;
       else if(value.startsWith("**"))rendered=<strong>{value.slice(2,-2)}</strong>;
       else if(value.startsWith("~~"))rendered=<s>{value.slice(2,-2)}</s>;
@@ -132,15 +161,15 @@ export const chatDecorations=[
 ] as const;
 export type ChatDecoration=(typeof chatDecorations)[number];
 const commonEmoji=["🙂","👍","🎉","✅","🙌","❤️","👏","👋","🙏","🤝","👀","💡","📌","📆","⭐","🚀"];
-export function ChatTools({advanced,emoji,changeAdvanced,changeEmoji,format,insert,canAnnounce,announcement,setAnnouncement,priority,setPriority,disabled}:{
+export function ChatTools({advanced,emoji,changeAdvanced,changeEmoji,format,insert,canAnnounce,canPrioritize,announcement,setAnnouncement,priority,setPriority,disabled}:{
   advanced:boolean;emoji:boolean;changeAdvanced:()=>void;changeEmoji:()=>void;format:(item:ChatDecoration)=>void;insert:(text:string)=>void;
-  canAnnounce:boolean;announcement:boolean;setAnnouncement:(enabled:boolean)=>void;priority:boolean;setPriority:(enabled:boolean)=>void;disabled:boolean;
+  canAnnounce:boolean;canPrioritize?:boolean;announcement:boolean;setAnnouncement:(enabled:boolean)=>void;priority:boolean;setPriority:(enabled:boolean)=>void;disabled:boolean;
 }){
   return <div className={styles.tools}>
     <button type="button" className={styles.smallButton} aria-pressed={advanced} onClick={changeAdvanced} disabled={disabled}>Format</button>
     <button type="button" className={styles.smallButton} aria-pressed={emoji} onClick={changeEmoji} disabled={disabled}>Emoji</button>
     {canAnnounce&&<button type="button" className={styles.smallButton} aria-pressed={announcement} onClick={()=>setAnnouncement(!announcement)} disabled={disabled}>Announcement</button>}
-    {announcement&&<label className={styles.priority}><input type="checkbox" checked={priority} onChange={event=>setPriority(event.target.checked)} disabled={disabled}/> Important</label>}
+    {(announcement||canPrioritize)&&<label className={styles.priority}><input type="checkbox" checked={priority} onChange={event=>setPriority(event.target.checked)} disabled={disabled}/> Important</label>}
     {advanced&&<div className={styles.formatBar} aria-label="Message formatting">{chatDecorations.map(item=><button className={styles.smallButton} type="button" key={item.id}
       aria-label={item.label} title={item.label} data-format={item.id} disabled={disabled} onMouseDown={e=>e.preventDefault()} onClick={()=>format(item)}>{item.glyph}</button>)}</div>}
     {emoji&&<div className={styles.formatBar} aria-label="Choose an emoji">{commonEmoji.map(item=><button className={styles.smallButton} type="button"
@@ -182,6 +211,53 @@ export function ReportMessageForm({conversation,message,close,refresh}:{conversa
       {name:"detail",label:"Additional details",type:"textarea"},
     ]} extra={{conversation,message:message.id}} submit="Submit report" refresh={refresh} onDone={close}/>
   </>;
+}
+
+export function AnnouncementReadership({conversation,message}:{conversation:string;message:string}) {
+  const [entry,setEntry]=useState<{delivered:number;read:number}|null>(null),[error,setError]=useState("");
+  const [check,setCheck]=useState(0);
+  useEffect(()=>{
+    let open=true;
+    api("messages/chat-announcement-stats",{conversation,message}).then(data=>{
+      if(open){setEntry(data);setError("");}
+    },reason=>{if(open)setError((reason as Error).message);});
+    return()=>{open=false;};
+  },[conversation,message,check]);
+  return <>
+    {error?<p className="form-error" role="alert">{error}</p>:entry?<dl className={styles.readership} aria-live="polite">
+      <div><dt>Delivered</dt><dd>{entry.delivered}</dd></div>
+      <div><dt>Read</dt><dd>{entry.read}</dd></div>
+    </dl>:<p role="status">Loading readership…</p>}
+    <p className={styles.helper}>Counts include confirmed receipts from current active members.</p>
+    <button className="btn btn-outline btn-small" type="button" onClick={()=>setCheck(value=>value+1)}>Refresh counts</button>
+  </>;
+}
+
+export function NamedMentionPicker({conversation,insert}:{conversation:string;insert:(token:string)=>void}) {
+  const [open,setOpen]=useState(false),[term,setTerm]=useState(""),[query,setQuery]=useState("");
+  const [targets,setTargets]=useState<{kind:string;name:string;token:string}[]|null>(null),[error,setError]=useState("");
+  useEffect(()=>{
+    if(!open)return;
+    let active=true;
+    setTargets(null);setError("");
+    api("messages/chat-mention-targets",{conversation,query}).then(data=>{
+      if(active){setTargets(data.targets);setError("");}
+    },reason=>{if(active)setError((reason as Error).message);});
+    return()=>{active=false;};
+  },[conversation,open,query]);
+  return <div>
+    <button type="button" className={styles.smallButton} aria-expanded={open} onClick={()=>setOpen(value=>!value)}>Mention a team or group</button>
+    {open&&<div className={`${styles.settingsPart} ${styles.mentionPicker}`}>
+      <label>Search teams, departments, or groups<input type="search" value={term} maxLength={100} onChange={event=>setTerm(event.target.value)}
+        onKeyDown={event=>{if(event.key==="Enter"){event.preventDefault();setQuery(term.trim());}else if(event.key==="Escape")setOpen(false);}}/></label>
+      <button type="button" className="btn btn-outline btn-small" onClick={()=>setQuery(term.trim())}>Search</button>
+      {error&&<p className="form-error" role="alert">{error}</p>}
+      {!targets&&!error?<p role="status">Finding eligible groups…</p>:targets?.length?<ul className={styles.resultList}>
+        {targets.map(target=><li key={target.token}><div><strong>{target.name}</strong><small>{target.kind}</small></div>
+          <button type="button" className="btn btn-outline btn-small" onClick={()=>{insert(target.token);setOpen(false);}}>Mention</button></li>)}
+      </ul>:!error&&<p>No matching groups in your scope.</p>}
+    </div>}
+  </div>;
 }
 
 export function ChatReportQueue({timeZone,onChanged}:{timeZone:string;onChanged:()=>void}){

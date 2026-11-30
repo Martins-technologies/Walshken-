@@ -1,0 +1,13 @@
+{
+  "id": "/staff",
+  "name": "Walshken Staff Portal",
+  "short_name": "Walshken",
+  "start_url": "/staff",
+  "scope": "/staff",
+  "display": "standalone",
+  "theme_color": "#122850",
+  "background_color": "#f7f9fc",
+  "icons": [
+    { "src": "/favicon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}

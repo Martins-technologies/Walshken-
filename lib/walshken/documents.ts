@@ -7,6 +7,8 @@ import { allowedDocumentActions, documentAdministrator, documentContext, documen
 import { allDocumentPermissions, documentCategories, documentLimits, documentPermissions, documentSafetyNotice, permissionBit, type DocumentEntry, type DocumentPermission, type DocumentRule, type DocumentVersion, type FolderEntry } from "./document-types";
 import { inspectDocument,renderDocumentPage } from "./document-render";
 import { deleteDocumentObject,getDocumentObject,putDocumentObject } from "./document-storage";
+import { chatVoiceMime } from "./chat-file-settings";
+import { inspectChatVoice } from "./chat-voice";
 
 const isAdmin=documentAdministrator;
 type Input=Record<string,unknown>;
@@ -66,10 +68,11 @@ export async function documentAction(db:Db,actor:Actor,action:string,data:Input,
   const mask=await requireDocumentPermission(db,actor,context,purpose),entry=context.document!;
   const versionId=str(data.version??entry.current_version,"version",80),version=await one<DocumentVersion>(db,"SELECT * FROM doc_versions WHERE id=? AND document_id=? AND org_id=?",versionId,target,actor.org_id);
   if(!version)return fail(404,"Version unavailable.");
+  if(version.mime===chatVoiceMime&&(!entry.chat_only||purpose!=="view"))return fail(403,"Voice notes can only be played in the protected viewer.");
   const token=await issueDocumentToken(request,actor,version,purpose);
   await documentEvent(db,actor,"Opened",target,`${purpose} access issued`,null,version.id);
   return json({ok:true,token,expiresAt:Date.now()+120_000,pages:version.page_count,name:entry.name,filename:version.filename,version:version.version,
-   permissions:allowedDocumentActions(mask),watermark:!!entry.watermark,url:`/api/documents/content?token=${encodeURIComponent(token)}`});
+   permissions:allowedDocumentActions(mask),watermark:!!entry.watermark,mime:version.mime,url:`/api/documents/content?token=${encodeURIComponent(token)}`});
  }
  if(action==="detail"){
   const context=await documentContext(db,actor,str(data.id,"document",80)),mask=await requireDocumentPermission(db,actor,context,"view"),entry=context.document!;
@@ -238,6 +241,8 @@ export async function documentContent(db:Db,actor:Actor,request:Request){
  await throttle(db,`document-open:${actor.id}`,300,60000);
  const context=await documentContext(db,actor,token.document);await requireDocumentPermission(db,actor,context,token.purpose);
  const version=await one<DocumentVersion>(db,"SELECT * FROM doc_versions WHERE id=? AND document_id=? AND org_id=?",token.version,token.document,actor.org_id);if(!version)return fail(404,"File version unavailable.");
+ const voice=version.mime===chatVoiceMime;
+ if(voice&&(!context.document?.chat_only||token.purpose!=="view"))return fail(403,"Voice notes can only be played in the protected viewer.");
  const headers={"Cache-Control":"private, no-store, max-age=0","Pragma":"no-cache","X-Content-Type-Options":"nosniff","Referrer-Policy":"no-referrer","Cross-Origin-Resource-Policy":"same-origin"};
  if(token.purpose==="print"&&!params.has("page")){
   await documentEvent(db,actor,"Printed",token.document,"Authorized print representation opened",null,version.id);
@@ -249,6 +254,11 @@ export async function documentContent(db:Db,actor:Actor,request:Request){
  if(bytes.length!==version.bytes||createHash("sha256").update(bytes).digest("hex")!==version.sha256)return fail(409,"Stored content verification failed. Contact an administrator.");
  // Fresh authorization immediately before delivering data, after storage/render work.
  const recheck=async()=>{const fresh=await currentActor(db,request);if(!fresh||needsStaffMfa(fresh))return fail(401,"Sign in again to open this document.");return requireDocumentPermission(db,fresh,await documentContext(db,fresh,token.document),token.purpose);};
+ if(voice){
+  inspectChatVoice(bytes);
+  await recheck();await documentEvent(db,actor,"Voice note opened",token.document,"Protected audio playback",null,version.id);
+  return new Response(new Uint8Array(bytes),{headers:{...headers,"Content-Type":chatVoiceMime,"Content-Disposition":"inline","Content-Security-Policy":"default-src 'none'; sandbox"}});
+ }
  if(token.purpose==="download"){
   await recheck();await documentEvent(db,actor,"Downloaded",token.document,"Original file delivered",null,version.id);
   return new Response(new Uint8Array(bytes),{headers:{...headers,"Content-Type":"application/octet-stream","Content-Disposition":`attachment; filename*=UTF-8''${encodeURIComponent(version.filename).replace(/'/g,"%27")}`,"Content-Security-Policy":"sandbox; default-src 'none'"}});

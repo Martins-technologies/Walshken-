@@ -56,7 +56,8 @@ export function Workspace({section,allowed,actor}:{section:string;allowed:readon
     : ["shifts","scheduling","approvals","leave"].includes(section) ? ["from","to","team","exceptions"]
       : ["payroll","salary"].includes(section) ? ["period"]
       : section === "projects" ? ["q","status","order","page","project"]
-      : section === "directory" ? ["employee"] : [];
+      : section === "directory" ? ["employee","q","page"]
+      : section === "notifications" ? ["status","page"] : [];
   const [drawer,setDrawer]=useState(false),[search,setSearch]=useState(false),[signingOut,setSigningOut]=useState(false);
   const aside=useRef<HTMLElement>(null),menuButton=useRef<HTMLButtonElement>(null),closeButton=useRef<HTMLButtonElement>(null);
   const navList=useRef<HTMLElement>(null);

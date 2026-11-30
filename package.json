@@ -55,6 +55,7 @@
     "postgres": "3.4.7",
     "react": "19.2.6",
     "react-dom": "19.2.6",
+    "web-push": "3.6.7",
     "yauzl": "3.4.0"
   },
   "devDependencies": {
@@ -62,6 +63,7 @@
     "@types/pg": "8.23.1",
     "@types/react": "19.2.14",
     "@types/react-dom": "19.2.3",
+    "@types/web-push": "3.6.4",
     "@types/yauzl": "2.10.3",
     "drizzle-kit": "0.31.10",
     "drizzle-orm": "0.45.2",

@@ -3,6 +3,8 @@ import {policyDates,type EmploymentTerms} from "./employment-engine";
 import { employmentEngineEnabled } from "./employment-catalog";
 import { localInstant } from "./attendance-rules";
 import { calendarTeams } from "./collaboration";
+import { staffCaseScope } from "./client-cases";
+import { clientPortalEnabled } from "./client-feature";
 import { holidayDataset, holidaysEnabled, readRule } from "./holiday-access";
 import { holidayDates } from "./canadian-calendars";
 import type { CompanyHoliday, HolidayAssignment, HolidayRule } from "./holiday-types";
@@ -19,6 +21,7 @@ export const staffCalendarEnabled = () => process.env.WALSHKEN_CALENDAR_ENABLED 
 
 type Person = CalendarPerson & { departmentName: string | null; managerName: string | null; jurisdiction: string; hireDate: string | null; endDate: string | null; active: boolean };
 type Timed = { id: string; title: string; starts_at: string; ends_at: string; employee_id: string };
+type CalendarAppointment = { id: string | null; case_id: string | null; employee_id: string; starts_at: string; ends_at: string; status: string };
 type Leave = { id: string; employee_id: string; starts_on: string; ends_on: string; category: string; status: string; note: string | null };
 type DateRow = { id: string; employee_id: string; work_date: string; status: string };
 type ProjectDate = { id: string; project_id: string; title: string; due_on: string; status: string; people: string[] };
@@ -271,7 +274,8 @@ export async function staffCalendar(db: Db, actor: Actor, params: URLSearchParam
   const stage = workDataset();
   const records = workforceEnabled() && selected.length > 0;
   const requestedType = (...types: CalendarKind[]) => kinds.length === 0 || types.some(type => kinds.includes(type));
-  const [shifts, tasks, meetings, leave, absences, sheets, corrections, swaps, paydays, holidays, taskDepartments, projects] = await Promise.all([
+  const appointmentCaseScope = staffCaseScope(actor);
+  const [shifts, tasks, meetings, leave, absences, sheets, corrections, swaps, paydays, holidays, taskDepartments, projects, appointments] = await Promise.all([
     records ? all<Timed & { location: string; state: string }>(db, `SELECT s.id,s.title,s.starts_at,s.ends_at,s.employee_id,s.location,s.state
       FROM shifts s WHERE s.org_id=? AND s.release_stage=? AND s.workflow_version=1 AND s.state IN ('Published'${personal ? "" : ",'Draft'"})
       AND s.starts_at<? AND s.ends_at>? AND s.employee_id IN(${ids})`, actor.org_id, stage, end, start, rosterJson) : [],
@@ -325,6 +329,13 @@ export async function staffCalendar(db: Db, actor: Actor, params: URLSearchParam
       AND t.employee_id IN(${ids})`, actor.org_id, taskDataset(), JSON.stringify(people.map(person => person.id))) : [],
     projectLifecycleEnabled() && taskPeople.length && requestedType("project")
       ? projectDates(db,actor,taskPeople,filters.department,from,to) : [],
+    clientPortalEnabled() && selected.length && requestedType("appointment", "busy") && staffFeatureAllowed(actor, "meetings")
+      ? all<CalendarAppointment>(db, `SELECT CASE WHEN a.employee_id=? THEN a.id END AS id,
+          CASE WHEN a.employee_id=? AND (${appointmentCaseScope.sql}) THEN c.id END AS case_id,
+          a.employee_id,a.starts_at,a.ends_at,a.status FROM client_appointments a
+          JOIN client_cases c ON c.id=a.case_id AND c.org_id=a.org_id
+          WHERE a.org_id=? AND a.status IN ('Booked','Completed') AND a.starts_at<? AND a.ends_at>?
+            AND a.employee_id IN(${ids})`, actor.id, actor.id, ...appointmentCaseScope.args, actor.org_id, end, start, rosterJson) : [],
   ]);
   const entries: CalendarEntry[] = [...holidays.entries];
   const appendDate = (id: string, kind: CalendarKind, title: string, day: string, people: string[], status?: string, href?: string, endDate = day) => {
@@ -369,6 +380,19 @@ export async function staffCalendar(db: Db, actor: Actor, params: URLSearchParam
       meetingRows.set(id, entries.at(-1)!);
     }
   }
+  for (const appointment of appointments) {
+    if (appointment.id) {
+      const href = appointment.case_id ? link("client-casework", {case: appointment.case_id, tab: "appointments"}) : undefined;
+      appendTimed("appointment:" + appointment.id, "appointment", "Client appointment", appointment.starts_at,
+        appointment.ends_at, [appointment.employee_id], appointment.status, href);
+    } else {
+      const key = "busy:" + appointment.employee_id + ":" + appointment.starts_at + ":" + appointment.ends_at;
+      if (!meetingRows.has(key)) {
+        appendTimed(key, "busy", "Busy", appointment.starts_at, appointment.ends_at, [appointment.employee_id], "Private commitment");
+        meetingRows.set(key, entries.at(-1)!);
+      }
+    }
+  }
   for (const row of leave) {
     const own = row.employee_id === actor.id;
     if (row.note?.startsWith("Company closure · ")) continue;
@@ -410,7 +434,7 @@ export async function staffCalendar(db: Db, actor: Actor, params: URLSearchParam
     }
   }
   const features:Partial<Record<CalendarKind,WorkspaceFeature>>={
-    shift:"shifts",task:"tasks",project:"projects",meeting:"meetings",busy:"meetings",
+    shift:"shifts",task:"tasks",project:"projects",meeting:"meetings",appointment:"meetings",busy:"meetings",
     leave:"leave",absence:"attendance",payroll:"payroll",
   };
   const permittedEntry=(entry:CalendarEntry)=>{
@@ -427,7 +451,7 @@ export async function staffCalendar(db: Db, actor: Actor, params: URLSearchParam
     })};
   }).filter(entry=>entry.people.length);
   const availabilityStatus: Partial<Record<CalendarKind, string>> = {
-    shift: "scheduled", leave: "time off", absence: "absence recorded", busy: "meeting scheduled", meeting: "meeting scheduled",
+    shift: "scheduled", leave: "time off", absence: "absence recorded", busy: "meeting scheduled", meeting: "meeting scheduled", appointment: "appointment scheduled",
   };
   const availability = personal ? [] : filteredEntries.flatMap(entry => {
     const status = entry.status === "Draft" ? undefined : availabilityStatus[entry.kind]

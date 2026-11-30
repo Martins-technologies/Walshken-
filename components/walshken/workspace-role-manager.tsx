@@ -1,13 +1,46 @@
 "use client";
 
-import { useState } from "react";
+import { useState, type FormEvent } from "react";
 import { roles, roleNames } from "@/lib/walshken/catalog";
 import { workspaceActions, workspaceFeatures } from "@/lib/walshken/workspace-features";
-import { ActionForm, Disclosure, Panel, Status, Table, dateText, options, type Field, type RecordRow } from "./ui";
+import { ActionForm, Disclosure, Panel, Status, Table, api, dateText, options, type Field, type RecordRow } from "./ui";
 
-export type WorkspaceRoleData = {custom:(Omit<RecordRow,"active">&{active:boolean})[];roster:RecordRow[];features:RecordRow[];history:RecordRow[]};
+export type WorkspaceRoleData = {custom:(Omit<RecordRow,"active">&{active:boolean})[];roster:RecordRow[];features:RecordRow[];history:RecordRow[];subjects?:RecordRow[]};
 const nameField = {name:"name",label:"Role name",required:true,max:80};
 const descriptionField = {name:"description",label:"Description",type:"textarea",max:450};
+
+type Explanation = {name:string;role:string;customRole:string|null;feature:keyof typeof workspaceFeatures;
+  actions:{action:string;status:string;sources:{type:string;source:string;action:string;effect:string}[]}[]};
+
+function FeatureExplanation({employees}:{employees:RecordRow[]}) {
+  const [result,setResult]=useState<Explanation|null>(null),[busy,setBusy]=useState(false),[error,setError]=useState("");
+  async function show(event:FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if(busy)return;
+    const values=Object.fromEntries(new FormData(event.currentTarget));
+    setBusy(true);setResult(null);setError("");
+    try{setResult(await api("governance/role-explain",values));}
+    catch(reason){setError((reason as Error).message);}
+    finally{setBusy(false);}
+  }
+  return <Disclosure title="Explain an employee’s access">
+    <p>Check which workspace rules apply to an employee. Record access still follows role, membership, and each module’s rules.</p>
+    <form className="staff-form" method="post" onSubmit={show}>
+      <div className="staff-fields"><label>Employee<select name="employee" required defaultValue=""><option value="">Choose an employee</option>
+        {employees.map(person=><option key={String(person.id)} value={String(person.id)}>{person.name} · {roleNames[String(person.role) as keyof typeof roleNames]}</option>)}</select></label>
+      <label>Feature<select name="feature" required defaultValue=""><option value="">Choose a feature</option>
+        {Object.entries(workspaceFeatures).map(([value,label])=><option value={value} key={value}>{label}</option>)}</select></label></div>
+      <button className="btn btn-outline btn-small" disabled={busy} type="submit">{busy?"Checking access…":"Explain access"}</button>
+    </form>
+    {error&&<p className="form-error" role="alert">{error}</p>}
+    {result&&<div aria-live="polite">
+      <p><strong>{result.name}</strong> · {result.role}{result.customRole?` · ${result.customRole}`:""} · {workspaceFeatures[result.feature]}</p>
+      <Table rows={result.actions.map(item=>({id:item.action,action:item.action,status:item.status,rules:item.sources.map(source=>
+        `${source.source} (${source.type}) · ${source.effect} ${source.action}`).join(" · ")||"Base role and record rules"}))}
+        columns={[{key:"action",title:"Action"},{key:"status",title:"Effective workspace policy"},{key:"rules",title:"Rule sources"}]}/>
+    </div>}
+  </Disclosure>;
+}
 
 export function WorkspaceRoleManager({data, staff, units, refresh}:{data:WorkspaceRoleData;staff:RecordRow[];units:RecordRow[];refresh:()=>void}) {
   const [principal,setPrincipal]=useState("role");
@@ -54,6 +87,7 @@ export function WorkspaceRoleManager({data, staff, units, refresh}:{data:Workspa
       </Disclosure>
     </Panel>
     <Panel title="Feature permission matrix" note="A deny takes precedence and can block a feature or action. Allow leaves underlying role, membership, and record permissions in effect. Unlisted rules inherit the existing policy.">
+      <FeatureExplanation employees={data.subjects??staff}/>
       <Disclosure title="Configure feature access">
         <div className="table-filter"><label>Apply to<select value={principal} onChange={event=>setPrincipal(event.target.value)}>
           <option value="role">Role</option><option value="employee">Employee</option><option value="department">Department</option><option value="division">Division</option>

@@ -4,7 +4,7 @@ import { timingSafeEqual } from "node:crypto";
 import { verifyStaffMfa } from "./staff-mfa";
 import { passwordHash, passwordMatches } from "./passwords";
 import { divisions, homepage } from "./catalog";
-import { type Actor, type Db, audit, database, digest, email, expiredSession, fail, id, issueSession, json, now, one, orgId, run, stmt, str, throttle } from "./server";
+import { type Actor, type Db, audit, database, digest, email, expiredSession, fail, id, issueSession, json, notify, now, one, orgId, run, stmt, str, throttle } from "./server";
 import { loginUsernamePattern, protectedStaffRole, staffIdentityEnabled } from "./staff-identity-policy";
 
 type StaffCredential = Actor & { password_hash: string; temporary_password_expires_at?: string | null };
@@ -175,6 +175,7 @@ export async function changePassword(request: Request, db: Db, actor: Actor, dat
     await run(tx, "UPDATE sessions SET ended_at=? WHERE employee_id=? AND ended_at IS NULL", at, actor.id);
     await audit(tx, actor, "Password changed", "credentials", actor.id).run();
   });
+  await notify(db,actor.id,"Staff password changed","If you did not change your password, contact your Walshken administrator.","/staff/profile").run().catch(()=>undefined);
 
   return expiredSession(request);
 }

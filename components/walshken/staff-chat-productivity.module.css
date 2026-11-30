@@ -1,0 +1,37 @@
+.shortcut,.tabs button{
+  display:inline-flex;align-items:center;justify-content:center;gap:.35rem;min-height:36px;padding:.3rem .6rem;
+  color:inherit;background:transparent;border:1px solid var(--border,#d6e0ed);border-radius:.5rem;cursor:pointer;
+  font:inherit;font-size:.8rem;font-weight:650;text-align:center;
+}
+.shortcut:hover,.tabs button:hover,.tabs button[aria-pressed="true"]{background:var(--surface-alt,#eef4fb);color:#16457e}
+.shortcut:disabled{opacity:.5;cursor:not-allowed}
+.dialog{width:min(94vw,42rem)}
+.dialog p{color:var(--text-muted,#465b75);font-size:.9rem;line-height:1.5}
+.tabs,.formActions,.rowActions{display:flex;flex-wrap:wrap;gap:.35rem}
+.tabs{margin:.6rem 0}
+.results{display:grid;gap:.35rem;padding:0;margin:.65rem 0;list-style:none}
+.results li{border-bottom:1px solid var(--border,#d6e0ed);padding:.35rem 0}
+.result{display:grid;gap:.15rem;width:100%;padding:.4rem .45rem;text-align:left;color:inherit;background:transparent;
+  border:0;border-radius:.5rem;cursor:pointer;overflow-wrap:anywhere;font:inherit}
+.result:hover{background:var(--surface-alt,#eef4fb)}
+.result small,.result span,.timeForm small{color:var(--text-muted,#465b75)}
+.result span{font-size:.9rem}
+.link{min-height:34px;border:0;padding:.15rem .4rem;color:#16457e;background:transparent;font:inherit;
+  font-size:.82rem;cursor:pointer;text-decoration:underline;text-underline-offset:.15em}
+.formActions{justify-content:flex-end;margin-top:.45rem}
+.timeForm,.preferences{display:grid;gap:.5rem}
+.timeForm label{display:grid;gap:.25rem;font-weight:600}
+.timeForm input,.timeForm textarea{width:100%;max-width:100%;padding:.5rem;color:inherit;background:inherit;
+  font:inherit;border:1px solid var(--border,#d6e0ed);border-radius:.4rem}
+.preferences label{display:flex;align-items:center;gap:.5rem;min-height:34px}
+.preferences input[type="checkbox"]{width:1.1rem;height:1.1rem}
+.quietHours{display:flex;flex-wrap:wrap;gap:.5rem .8rem;border:1px solid var(--border,#d6e0ed);border-radius:.4rem;margin:0}
+.quietHours legend,.quietHours small{color:var(--text-muted,#465b75)}
+.quietHours small{width:100%}
+.quietHours input{font:inherit;min-height:36px}
+.preferences button{justify-self:start}
+.empty{margin:.7rem 0}
+@media(max-width:720px){
+  .tabs button,.shortcut,.link{min-height:44px}
+  .timeForm input,.timeForm textarea{font-size:16px}
+}

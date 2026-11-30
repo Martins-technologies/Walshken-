@@ -2,6 +2,7 @@ import { all, fail, id, now, one, run, staffActorWithAccess, type Actor, type Db
 import { communicationPolicy, retentionCutoff, staffConversationPredicate } from "./collaboration";
 import { communicationGovernanceEnabled } from "./communication-access";
 import { staffFeatureAllowed } from "./workspace-features";
+import { staffChatAnnouncementVisibility } from "./staff-chat-events";
 import { allDocumentPermissions, documentPermissions, permissionBit, type DocumentEntry, type DocumentPermission, type DocumentRule, type FolderEntry } from "./document-types";
 
 export const documentsEnabled=()=>process.env.WALSHKEN_DOCUMENTS_ENABLED==="1";
@@ -34,10 +35,14 @@ async function chatDocumentView(db:Db,actor:Actor,upload:ChatDocumentUpload) {
  if(actor.role==="guest"||!upload.message_id||!upload.recipient_ids.includes(actor.id))return false;
  const policy=await communicationPolicy(db,actor),scope=staffConversationPredicate(actor,policy);
  return Boolean(await one(db,`SELECT c.id FROM conversations c
-  JOIN messages msg ON msg.conversation_id=c.id AND msg.id=? AND msg.document_id=?
+  JOIN messages msg ON msg.conversation_id=c.id AND msg.id=?
   JOIN conversation_members m ON m.conversation_id=c.id AND m.employee_id=?
-  WHERE c.id=? AND c.org_id=? AND c.kind<>'External' AND msg.deleted_at IS NULL AND msg.created_at>=? AND (${scope.sql})`,
-  upload.message_id,upload.document_id,actor.id,upload.conversation_id,actor.org_id,retentionCutoff(policy.message_retention_days),...scope.args));
+  WHERE c.id=? AND c.org_id=? AND c.kind<>'External' AND msg.deleted_at IS NULL AND msg.created_at>=?
+  AND (${scope.sql}) AND (${staffChatAnnouncementVisibility(actor,"msg")})
+  AND (msg.document_id=? OR EXISTS (SELECT 1 FROM staff_chat_message_attachments attachment
+    WHERE attachment.org_id=c.org_id AND attachment.conversation_id=c.id AND attachment.message_id=msg.id AND attachment.document_id=?))`,
+  upload.message_id,actor.id,upload.conversation_id,actor.org_id,retentionCutoff(policy.message_retention_days),...scope.args,
+  upload.document_id,upload.document_id));
 }
 export type AccessContext={document?:DocumentEntry;folders:FolderEntry[];department:string|null;group:string|null};
 export async function documentContext(db:Db,actor:Actor,documentId?:string,folderId?:string):Promise<AccessContext>{
@@ -71,7 +76,7 @@ export async function documentEvaluation(db:Db,actor:Actor):Promise<DocumentEval
 }
 export async function documentMask(db:Db,actor:Actor,context:AccessContext,depth=0,evaluation?:DocumentEvaluation):Promise<number>{
  if(actor.status!=="Active"||actor.employment_status==="Ended")return 0;
- if(documentAdministrator(actor))return allDocumentPermissions;
+ if(documentAdministrator(actor)&&!context.document?.chat_only)return allDocumentPermissions;
  if(depth>6)return 0;
  let chatUpload:ChatDocumentUpload|null|undefined;
  if(context.document?.chat_only){
@@ -85,6 +90,7 @@ export async function documentMask(db:Db,actor:Actor,context:AccessContext,depth
  }
  const chatOwner=!!chatUpload&&context.document?.owner_id===actor.id;
  if(chatUpload&&!chatOwner&&!await chatDocumentView(db,actor,chatUpload))return 0;
+ if(documentAdministrator(actor))return chatOwner?allDocumentPermissions:permissionBit("view");
  let groups=evaluation?.groups.get(actor.id);if(!groups){groups=new Set((await documentGroups(db,actor)).map(g=>g.id));evaluation?.groups.set(actor.id,groups);}
  let departments=evaluation?.departments.get(actor.id);if(!departments){departments=await documentDepartments(db,actor);evaluation?.departments.set(actor.id,departments);}
  const scopes:[string,string][]=[["organization",actor.org_id],...context.folders.map(f=>["folder",f.id] as [string,string])];

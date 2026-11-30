@@ -8,6 +8,7 @@ import { maintainClientAppointmentReminders } from "../lib/walshken/client-appoi
 import { scheduledMeetingTime } from "../lib/walshken/meeting-invitations.ts";
 import { database, digest, now, one, all, run } from "../lib/walshken/server.ts";
 import { guardClientAppointmentsForStaff } from "../lib/walshken/client-appointment-conflicts.ts";
+import { staffCalendar } from "../lib/walshken/staff-calendar.ts";
 
 const source=process.cwd(), sandbox=mkdtempSync(join(tmpdir(),"walshken-client-appointments-")), migrations=join(sandbox,"supabase","migrations");
 mkdirSync(migrations,{recursive:true});
@@ -98,6 +99,19 @@ const selected=winners.findIndex(result=>result.status===201);
 const [owner,ownedCase,intruder,intruderCase]=selected===0?[client,caseA,peer,caseB]:[peer,caseB,client,caseA];
 const winning=winners[selected].body.appointment;
 assert.equal(typeof winning.id,"string");
+async function appointmentCalendarFor(account, mode) {
+  const actor = await one(db, "SELECT * FROM employees WHERE id=?", account.id);
+  const from = relative(-1440).slice(0,10), to = relative(2880).slice(0,10);
+  return (await (await staffCalendar(db, actor, new URLSearchParams({mode,from,to,types:"appointment,busy"}))).json()).calendar;
+}
+const appointmentEntry = (await appointmentCalendarFor(host,"employee")).entries.find(entry=>entry.id==="appointment:"+winning.id);
+assert.ok(appointmentEntry, "The assigned representative can see the booking in the Staff Calendar");
+assert.equal(new URL(appointmentEntry.href,origin).searchParams.get("case"),ownedCase);
+assert.equal(new URL(appointmentEntry.href,origin).searchParams.get("tab"),"appointments");
+const managerEntries = (await appointmentCalendarFor(admin,"admin")).entries;
+assert.ok(managerEntries.some(entry=>entry.kind==="busy"&&entry.people.includes(host.id)));
+assert.doesNotMatch(JSON.stringify(managerEntries),new RegExp(winning.id+"|"+ownedCase));
+assert.deepEqual((await appointmentCalendarFor(outside,"employee")).entries,[]);
 assert.equal((await expect("client",owner,ownedCase,200,undefined,"&view=summary")).appointments[0].id,winning.id);
 await expect("client",intruder,intruderCase,404,undefined,`&appointment=${winning.id}&view=calendar`);
 const calendar=await expect("client",owner,ownedCase,200,undefined,`&appointment=${winning.id}&view=calendar`);
@@ -116,6 +130,7 @@ else {
 await assert.rejects(()=>db.transaction(tx=>guardClientAppointmentsForStaff(tx,"walshken",[host.id],moved.startsAt,moved.endsAt)),/already has a client appointment/);
 await expect("client",owner,ownedCase,409,{action:"cancel",appointment:winning.id,revision:1});
 await expect("client",owner,ownedCase,200,{action:"cancel",appointment:winning.id,revision:2});
+assert.ok(!(await appointmentCalendarFor(host,"employee")).entries.some(entry=>entry.id==="appointment:"+winning.id));
 await db.transaction(tx=>guardClientAppointmentsForStaff(tx,"walshken",[host.id],moved.startsAt,moved.endsAt));
 await expect("client",intruder,intruderCase,201,{action:"book",slot:slot1});
 assert.ok((await expect("client",owner,ownedCase,200)).appointments.some(item=>item.status==="Cancelled"));

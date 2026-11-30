@@ -4,7 +4,10 @@ const readiness = { WALSHKEN_TEST_READINESS: "1", WALSHKEN_TEST_EMPLOYMENT: "1" 
 const enterprise = { ...readiness, WALSHKEN_TEST_ENTERPRISE: "1", WALSHKEN_TEST_ENTERPRISE_ONLY: "1" };
 const suites = {
   "staff-chat-realtime": ["tests/verify-staff-chat-realtime.mjs"],
+  "staff-chat-productivity": ["tests/verify-staff-chat-productivity.mjs"],
   "staff-chat-extras": ["tests/verify-staff-chat-extras.mjs"],
+  "staff-web-push": ["tests/verify-staff-web-push.mjs"],
+  "staff-team-lifecycle": ["tests/verify-staff-team-lifecycle.mjs"],
   "workspace-roles": ["tests/verify-workspace-roles.mjs"],
   "client-production-access": ["tests/verify-production-client-access.mjs"],
   "client-security-phase-two": ["tests/verify-client-security-phase-two.mjs"],

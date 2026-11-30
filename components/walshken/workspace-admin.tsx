@@ -4,6 +4,7 @@ import {HolidayWorkspace} from "./holidays";
 import {PayrollWorkspace} from "./payroll";
 import {WorkforceWorkspace} from "./workforce";
 import {StaffPerformance} from "./staff-performance";
+import {StaffTeamSettings,type StaffTeamLifecycleData} from "./staff-team-discovery";
 import { useState, type FormEvent } from "react";
 import { inquiryStatuses } from "@/lib/walshken/customer-status";
 import { countries, countryName, divisions, providers, roleNames, roles, type Role } from "@/lib/walshken/catalog";
@@ -57,6 +58,7 @@ function Employees({actor,data,refresh,rolesOnly,setQuery}:{actor:Viewer;data:Vi
         {name:"expectedHours",label:"Expected weekly hours",type:"number",value:40,min:0,max:80},
         {name:"breakPolicy",label:"Break policy",options:[["unpaid","Unpaid"],["paid","Paid"]],value:"unpaid",required:true},
         field("leaveDays","Annual leave days","number",false),
+        {name:"emailAccess",label:"Email the activation code to the work address",type:"checkbox"},
       ]} submit={data.staffIdentity?"Create employee":"Create employee and invite"} refresh={refresh}/></Disclosure>}
       <Table rows={data.rows??[]} columns={[column("employee_no","ID"),column("name","Name"),roleColumn,column("department","Department"),dateColumn("hire_date","Original hire date"),status]}
         actions={(employee)=>(employee.id!==actor.id&&employee.role!=="super_admin"
@@ -237,7 +239,7 @@ function Payroll({data,refresh}:{data:ViewData;refresh:()=>void}){
   </>;
 }
 
-export function AdminViews({section,actor,data,refresh,setQuery}:{section:string;actor:Viewer;data:ViewData;refresh:()=>void;setQuery:(query:string)=>void}){
+export function AdminViews({section,actor,data,refresh,setQuery}:{section:string;actor:Viewer;data:ViewData & StaffTeamLifecycleData;refresh:()=>void;setQuery:(query:string)=>void}){
   const rows=data.rows??[];
   if(data.managedHolidays)return <HolidayWorkspace actor={actor} data={data} refresh={refresh} setQuery={setQuery}/>;
   if(data.managedPayroll)return <PayrollWorkspace actor={actor} data={data} refresh={refresh} setQuery={setQuery}/>;
@@ -266,18 +268,20 @@ export function AdminViews({section,actor,data,refresh,setQuery}:{section:string
           {...field("region","Province or region","text",false),value:row.region},
         ]:[]),
       ]} submit="Save unit" refresh={refresh}/>
+      {data.staffTeamLifecycleEnabled&&row.kind==="Team"&&<StaffTeamSettings team={String(row.id)}
+        settings={data.teamLifecycle?.find(team=>team.team_id===row.id)} refresh={refresh}/>}
       {data.managementTeams&&["Team","Department"].includes(value(row,"kind"))&&<>
-        <ActionForm path="organization/membership-add" extra={{unit:row.id}}
+        {!data.teamLifecycle?.some(team=>team.team_id===row.id&&team.archived_at)&&<ActionForm path="organization/membership-add" extra={{unit:row.id}}
           fields={[employeeField((data.staff??[]).filter(employee=>employee.department_id!==row.id
             && !data.unitMemberships?.some(member=>member.unit_id===row.id&&member.employee_id===employee.id)),"employee","Add employee")]}
-          submit="Add member" refresh={refresh}/>
+          submit="Add member" refresh={refresh}/>}
         <Table rows={(data.unitMemberships??[]).filter(member=>member.unit_id===row.id)} columns={[
           column("name","Employee"),column("employee_no","Employee number"),
           {key:"primary_department",title:"Membership",render:member=>member.primary_department?"Primary department":
             <Quick path="organization/membership-remove" data={{unit:row.id,employee:member.employee_id}} refresh={refresh}>Remove member</Quick>},
         ]} empty="No assigned employees"/>
       </>}
-      <ActionForm path="organization/delete-unused" extra={{id:row.id}} fields={[field("confirmation","Type DELETE to remove this unused unit")]} submit="Delete unused unit" refresh={refresh}/>
+      {(!data.staffTeamLifecycleEnabled||row.kind!=="Team")&&<ActionForm path="organization/delete-unused" extra={{id:row.id}} fields={[field("confirmation","Type DELETE to remove this unused unit")]} submit="Delete unused unit" refresh={refresh}/>}
     </Disclosure>)}
 
   </Panel>;

@@ -65,6 +65,7 @@
 [data-kind=task]{--chip-bg:#f2eaff;--chip-ink:#573598;--chip-color:#7952ba}
 [data-kind=project]{--chip-bg:#e6effd;--chip-ink:#254679;--chip-color:#496da7}
 [data-kind=meeting]{--chip-bg:#e1f4f4;--chip-ink:#165a63;--chip-color:#15848a}
+[data-kind=appointment]{--chip-bg:#e0f2ec;--chip-ink:#14594a;--chip-color:#177e68}
 [data-kind=leave]{--chip-bg:#e2f4e9;--chip-ink:#205c39;--chip-color:#2d8755}
 [data-kind=absence]{--chip-bg:#fae6eb;--chip-ink:#8b2340;--chip-color:#b64968}
 [data-kind=statutory]{--chip-bg:#fff1d3;--chip-ink:#714f13;--chip-color:#ae7819}

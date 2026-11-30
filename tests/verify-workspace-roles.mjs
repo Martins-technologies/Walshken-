@@ -73,6 +73,13 @@ await request("messages/send",403,member,{conversation,body:"Role denies sends"}
 await request("governance/feature-policy",200,administrator,{principalType:"employee",principal:staff.id,feature:"direct",operation:"create",effect:"allow"});
 await request("messages/send",403,member,{conversation,body:"Allow does not override a deny"});
 await request("governance/feature-policy",200,administrator,{principalType:"department",principal:department,feature:"direct",operation:"view",effect:"deny"});
+await request("governance/role-explain",403,member,{employee:staff.id,feature:"direct"});
+const explained=await request("governance/role-explain",200,administrator,{employee:staff.id,feature:"direct"});
+assert.equal(explained.customRole,"Dispatch reviewer updated");
+assert.deepEqual(explained.actions.find(row=>row.action==="create").sources.map(row=>[row.type,row.source,row.effect]),[
+  ["department","Operations","deny"],["employee","Review Member","allow"],["role","Dispatch reviewer updated","deny"],
+]);
+assert.equal(explained.actions.find(row=>row.action==="create").status,"Denied by policy");
 await request("conversation/"+conversation,404,member);
 await request("conversation/"+conversation,404,peer);
 await request("governance/feature-policy",200,administrator,{principalType:"department",principal:department,feature:"direct",operation:"view",effect:"inherit"});
@@ -81,6 +88,7 @@ await request("governance/role-state",200,administrator,{id:role,state:"paused"}
 await request("view/profile",401,member);
 await request("session/login",200,member,member);
 await request("view/tasks",403,member);
+assert.equal((await request("governance/role-explain",200,administrator,{employee:staff.id,feature:"tasks"})).actions[0].status,"Role paused");
 await request("governance/role-state",200,administrator,{id:role,state:"active"});
 await request("session/login",200,member,member);
 await request("conversation/"+conversation,200,member);

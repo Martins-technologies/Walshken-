@@ -1,0 +1,23 @@
+.search {display:flex; align-items:center; flex-wrap:wrap; gap:9px; margin-bottom:16px}
+.search label {flex:1 1 260px; display:flex; align-items:center; gap:9px; min-width:0; padding:0 11px; border:1px solid var(--line); border-radius:8px}
+.search label:focus-within {outline:2px solid var(--blue); outline-offset:2px}
+.search input {border:0; background:transparent; flex:1; min-width:0; min-height:44px; font:inherit}
+.search input:focus-visible {outline:0}
+.search label svg {color:var(--muted); flex-shrink:0}
+.people {display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,230px),1fr)); gap:10px; margin:0; padding:0; list-style:none}
+.people a {display:flex; min-height:65px; align-items:center; gap:10px; height:100%; border:1px solid var(--line); border-radius:9px; padding:10px}
+.people a:hover,.people a:focus-visible {background:var(--cloud); border-color:var(--blue)}
+.people a>svg {flex-shrink:0; color:var(--muted)}
+.personCopy {flex:1; min-width:0; overflow-wrap:anywhere; display:grid; gap:3px}
+.personCopy small {color:var(--muted); line-height:1.3}
+.portrait {width:40px; height:40px; border-radius:50%; display:grid; place-items:center; flex-shrink:0; overflow:hidden; background:var(--cloud); color:var(--blue-dark); font-weight:700}
+.portrait img {height:100%; width:100%; object-fit:cover}
+.profile {display:flex; gap:16px; flex-wrap:wrap; align-items:flex-start; padding:4px 0}
+.profile>.portrait {width:64px; height:64px; font-size:1.15rem}
+.profileCopy {flex:1 1 180px; min-width:0}
+.profileCopy h3 {margin:3px 0; font-size:1.23rem; overflow-wrap:anywhere}
+.profileCopy p {margin:5px 0; color:var(--muted)}
+.profileCopy dl {display:grid; grid-template-columns:minmax(0,max-content) minmax(0,1fr); gap:5px 12px; margin:14px 0 0; overflow-wrap:anywhere}
+.profileCopy dt {color:var(--muted); font-size:.82rem}
+.profileCopy dd {margin:0; font-size:.87rem}
+.pagination {display:flex; align-items:center; flex-wrap:wrap; gap:12px; margin-top:16px; color:var(--muted); font-size:.82rem}

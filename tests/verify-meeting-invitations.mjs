@@ -29,7 +29,7 @@ export async function verifyExternalMeetingInvitations({db,request,admin,staff,s
   const future=ms=>new Date(Date.now()+ms).toISOString();
   const options={...values,title:"External video meeting",type:"Group",mode:"Video",waiting:"0",members:[staffId],
     description:"Project meeting",instructions:"Bring the agenda",timeZone:"Asia/Karachi",
-    startsAt:future(60_000),endsAt:future(3_600_000),externalEmails:"Guest@partner.test, QA-Declined@partner.test;guest@partner.test"};
+    startsAt:future(60_000),endsAt:future(3_600_000),externalEmails:"Guest Participant <Guest@partner.test>, QA-Declined@partner.test;guest@partner.test"};
   assert.equal(scheduledMeetingTime("2027-02-05T15:30","meeting start","Asia/Karachi"),"2027-02-05T10:30:00.000Z");
   assert.throws(()=>scheduledMeetingTime("2027-03-14T02:30","start","America/Toronto"),/clock change/);
   assert.throws(()=>scheduledMeetingTime("2027-11-07T01:30","start","America/Toronto"),/unambiguous/);
@@ -45,6 +45,7 @@ export async function verifyExternalMeetingInvitations({db,request,admin,staff,s
   const rows=await all("SELECT * FROM staff_meeting_guests WHERE meeting_id=? ORDER BY email",id);
   assert.equal(rows.length,2,"Canonical and duplicate email handling");
   const [external,declined]=rows;
+  assert.equal(external.name,"Guest Participant");
   const vercelEnvironment = {VERCEL_ENV:process.env.VERCEL_ENV,VERCEL_BRANCH_URL:process.env.VERCEL_BRANCH_URL,VERCEL_URL:process.env.VERCEL_URL};
   try {
     process.env.VERCEL_ENV="preview";

@@ -4,9 +4,85 @@ import { inspectDocument } from "./document-render";
 import { deleteDocumentObject, putDocumentObject } from "./document-storage";
 import { scanStaffUpload } from "./staff-delivery";
 import { staffConversationAccess } from "./collaboration";
+import { chatAttachmentLimit, chatVoiceMime, messageLinks, type ChatDocument, type ChatSharedContentPage } from "./chat-file-settings";
+import { inspectChatVoice } from "./chat-voice";
+import { staffChatAnnouncementVisibility } from "./staff-chat-events";
 import { all, AppError, fail, id, json, now, run, staffActorWithAccess, str, throttle, type Actor, type Db } from "./server";
 
 export const messageDocumentsEnabled = () => documentsEnabled() && process.env.WALSHKEN_MESSAGE_DOCUMENTS_ENABLED === "1";
+
+type MessageDocumentRow = { id: string; document_id: string | null };
+
+export function requestedMessageDocuments(data: Record<string,unknown>) {
+  const legacy = str(data.document,"document",80,false);
+  if (data.documents === undefined) return legacy ? [legacy] : [];
+  if (!Array.isArray(data.documents) || data.documents.length > chatAttachmentLimit) {
+    return fail(400,`Attach up to ${chatAttachmentLimit} documents per message.`);
+  }
+  const ids = data.documents.map(document => str(document,"document",80));
+  if (legacy && ids[0] !== legacy) return fail(400,"The attached documents do not match the message.");
+  if (new Set(ids).size !== ids.length) return fail(400,"Attach each document only once.");
+  return ids;
+}
+
+export async function messageDocumentIds(db:Db, actor:Actor, conversation:string, rows:readonly MessageDocumentRow[]) {
+  const ids = new Map(rows.map(row => [row.id,row.document_id ? [row.document_id] : []]));
+  if (!rows.length) return ids;
+  const extra = await all<{message_id:string;document_id:string}>(db, `SELECT message_id,document_id FROM staff_chat_message_attachments
+    WHERE org_id=? AND conversation_id=? AND message_id=ANY(?::text[]) ORDER BY message_id,position`,actor.org_id,conversation,rows.map(row=>row.id));
+  for (const entry of extra) ids.get(entry.message_id)?.push(entry.document_id);
+  return ids;
+}
+
+export async function bindAdditionalMessageDocuments(db:Db, actor:Actor, conversation:string, message:string, documents:readonly string[]) {
+  for (const [index, document] of documents.slice(1).entries()) {
+    await run(db,"INSERT INTO staff_chat_message_attachments(org_id,conversation_id,message_id,document_id,position) VALUES(?,?,?,?,?)",
+      actor.org_id,conversation,message,document,index+2);
+  }
+}
+
+export async function visibleMessageDocuments(db:Db,actor:Actor,ids:ReadonlyMap<string,string[]>) {
+  const output:Record<string,ChatDocument[]> = Object.create(null);
+  const documents = new Set([...ids.values()].flat());
+  if (!documents.size) return output;
+  const evaluation = await documentEvaluation(db,actor);
+  const names = new Map<string,string>();
+  for (const document of documents) {
+    const name = await messageDocumentName(db,actor,document,evaluation);
+    if (name) names.set(document,name);
+  }
+  if (!names.size) return output;
+  const voices=await all<{id:string}>(db,`SELECT d.id FROM doc_entries d JOIN doc_versions v ON v.id=d.current_version
+    AND v.document_id=d.id AND v.org_id=d.org_id WHERE d.org_id=? AND d.chat_only=1 AND d.id=ANY(?::text[]) AND v.mime=?`,
+    actor.org_id,[...names.keys()],chatVoiceMime);
+  const voiceIds=new Set(voices.map(record=>record.id));
+  for (const [message,attached] of ids) {
+    const permitted = attached.flatMap(document=>{
+      const name=names.get(document);
+      return name ? [{id:document,name,...(voiceIds.has(document)?{mime:chatVoiceMime}:{})}] : [];
+    });
+    if (permitted.length) output[message]=permitted;
+  }
+  return output;
+}
+
+export async function messageSharedContent(db:Db, actor:Actor, target:string,before:string,cutoff:string,includeDocuments:boolean):Promise<ChatSharedContentPage> {
+  const rows=await all<MessageDocumentRow & {body:string;created_at:string}>(db,`SELECT m.id,m.body,m.created_at,
+    ${includeDocuments ? "m.document_id" : "NULL::text"} AS document_id
+    FROM messages m WHERE m.conversation_id=? AND m.created_at>=? AND m.deleted_at IS NULL
+    AND (${staffChatAnnouncementVisibility(actor,"m")}) AND (?='' OR m.created_at || '/' || m.id < ?)
+    AND (strpos(lower(m.body),'https://')>0 ${includeDocuments ? `OR m.document_id IS NOT NULL OR EXISTS (
+      SELECT 1 FROM staff_chat_message_attachments a WHERE a.org_id=? AND a.conversation_id=m.conversation_id AND a.message_id=m.id)` : ""})
+    ORDER BY m.created_at DESC,m.id DESC LIMIT 31`,target,cutoff,before,before,...(includeDocuments?[actor.org_id]:[]));
+  const page=rows.slice(0,30);
+  const visible=includeDocuments?await visibleMessageDocuments(db,actor,await messageDocumentIds(db,actor,target,page)):{};
+  const last=page.at(-1);
+  return {
+    documents:page.flatMap(row=>(visible[row.id]??[]).map(file=>({...file,message:row.id,createdAt:row.created_at}))),
+    links:page.flatMap(row=>messageLinks(row.body).map(link=>({...link,message:row.id,createdAt:row.created_at}))),
+    next:rows.length>30&&last?`${last.created_at}/${last.id}`:null,
+  };
+}
 
 export async function shareMessageDocument(db: Db, actor: Actor, conversation: string, kind: string, document: string, message?: string) {
   if (!messageDocumentsEnabled()) return fail(404, "Document attachments are unavailable.");
@@ -67,9 +143,9 @@ export async function uploadMessageDocumentFile(db: Db, actor: Actor, request: R
 
   const bytes = Buffer.from(await file.arrayBuffer());
   await scanStaffUpload(db, bytes, actor, file.name);
-  const inspected = await inspectDocument(file.name, bytes);
+  const inspected = file.name.toLowerCase().endsWith(".wav") ? inspectChatVoice(bytes) : await inspectDocument(file.name, bytes);
   const target = id(), version = id(), cleanup = id(), key = `walshken/${actor.org_id}/documents/${target}/${version}`;
-  const name = inspected.filename.slice(0,150);
+  const name = inspected.mime===chatVoiceMime?"Voice note":inspected.filename.slice(0,150);
   await run(db, "INSERT INTO doc_object_cleanup(id,org_id,storage_key,created_at) VALUES(?,?,?,?)", cleanup, actor.org_id, key, now());
   await putDocumentObject(db, key, bytes, inspected.mime);
   try {

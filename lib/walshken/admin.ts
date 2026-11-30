@@ -2,6 +2,7 @@ import {clientPortalEnabled} from "./client-feature";
 import {validateStripeSettings,verifyStripeConnection} from "./client-finance-payments";
 import {requireEmployeeAction,requireOrganizationAction} from './staff-authority';
 import {managementTeamsEnabled,organizationMembershipAction} from './staff-unit-memberships';
+import {staffTeamLifecycleAction,staffTeamLifecycleEnabled} from './staff-team-lifecycle';
 import {integrationSettings} from "./integration-settings";
 import {verifyStorageRotation} from "./storage-rotation";
 import {validateClientStorage} from "./client-document-storage";
@@ -54,6 +55,8 @@ async function temporaryCredential() {
 export async function adminAction(db: Db, actor: Actor, area: string, action: string, data: Record<string, unknown>) {
   if (area === "organization" && ["membership-add","membership-remove"].includes(action))
     return organizationMembershipAction(db,actor,action,data);
+  if (area === "organization" && ["team-settings","team-archive","team-restore"].includes(action))
+    return staffTeamLifecycleAction(db,actor,action,data);
   if (area === "employees") {
     if ((!canManage(actor) || actor.role === "manager") && !actor.permissions?.some(rule=>rule.effect==="allow" && rule.action.startsWith("people."))) return fail(403,"Employee administration access is required.");
     if (action === "add") {
@@ -83,6 +86,9 @@ export async function adminAction(db: Db, actor: Actor, area: string, action: st
       const employmentStatus = identity ? pick(data.employmentStatus ?? "Active",employmentStatuses.filter(status=>status!=="Ended"),"employment status") : "Active";
       const code = randomBytes(27).toString("base64url");
       const temporary = workEmail ? null : await temporaryCredential();
+      const sendEmail = data.emailAccess === true;
+      if (sendEmail && !workEmail) return fail(400,"Enter a work email or clear the activation email option.");
+      const invitationId = id();
       await db.batch([
         stmt(db, `INSERT INTO employees
           (id,org_id,employee_no,name,email,role,title,department_id,division_id,office_id,manager_id,country,jurisdiction,time_zone,
@@ -96,11 +102,17 @@ export async function adminAction(db: Db, actor: Actor, area: string, action: st
           data.leaveDays !== "" && data.leaveDays != null ? integer(data.leaveDays,"leave days",0,365) : null, employmentStatus, ...(identity ? [username] : [])),
         temporary
           ? stmt(db,"INSERT INTO credentials (employee_id,password_hash,temporary_password_expires_at) VALUES (?,?,?)",target,temporary.hash,temporary.expiresAt)
-          : stmt(db,"INSERT INTO invitations (id,employee_id,code_hash,expires_at) VALUES (?,?,?,?)",id(),target,await digest(code),accessExpiresAt()),
+          : stmt(db,"INSERT INTO invitations (id,employee_id,code_hash,expires_at) VALUES (?,?,?,?)",invitationId,target,await digest(code),accessExpiresAt()),
         audit(db, actor, "Employee created", "employee", target),
         ...(temporary ? [audit(db,actor,"Temporary password issued","identity",target)] : []),
       ]);
       if (temporary) return json({ok:true,temporaryPassword:temporary.password,username,expiresAt:temporary.expiresAt,message:"Employee created. Share their sign-in name and temporary password privately."},201);
+      if (sendEmail && workEmail) {
+        const site=staffEmailOrigin();
+        const status=site ? await sendAccessCode(db,workEmail,code,invitationId,site).catch(()=>"failed") : "disconnected";
+        if (status==="sent") return json({ok:true,message:"Employee created. Resend accepted the activation email."},201);
+        return json({ok:true,code,message:"Employee created. Email could not be sent. Share the 48-hour activation code privately."},201);
+      }
       return json({ ok: true, code, message: "Employee created. The activation code expires in 48 hours." }, 201);
     }
     const target = str(data.id, "employee", 80);
@@ -302,6 +314,7 @@ export async function adminAction(db: Db, actor: Actor, area: string, action: st
         "SELECT kind,country,region,time_zone FROM units WHERE org_id=? AND id=? FOR UPDATE",actor.org_id,target);
       if(!unit)return fail(404,"Organization unit unavailable.");
       if(action==="delete-unused"){
+        if(unit.kind==="Team"&&staffTeamLifecycleEnabled())return fail(409,"Archive this team to keep its history.");
         if(data.confirmation!=="DELETE")return fail(400,"Type DELETE to confirm removal of the unused unit.");
         if(await one(tx,`SELECT id FROM staff_action_permissions WHERE org_id=? AND scope_id=? AND scope_type IN ('department','division')
           UNION ALL SELECT id FROM employees WHERE org_id=? AND (office_id=? OR department_id=? OR division_id=?) LIMIT 1`,

@@ -32,6 +32,7 @@ if(process.env.WALSHKEN_TEST_SOURCE==="1") {
     "20261201110501_staff_username_identifier_required.sql",
     "20261201111500_chat_document_uploads.sql",
     "20261201112000_staff_chat_extras.sql",
+    "20261201113500_staff_chat_multiple_attachments.sql",
   ];
   for(const [index,name] of collaborationMigrations.entries()){
     copyFileSync(join(process.cwd(),"supabase/migrations",name),join(sandbox,"drizzle","00"+(26+index)+"_collaboration.sql"));

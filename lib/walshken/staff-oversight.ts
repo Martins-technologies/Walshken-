@@ -1,6 +1,6 @@
 import { expectedTimesheets, expectedTimesheetsEnabled } from "./expected-timesheets";
 import {actionScope,hasAction} from './staff-authority';
-import { all, one, run, id, now, digest, orgId, audit, date, integer, str, fail, json, requireSuper, type Actor, type Db } from "./server";
+import { all, one, run, id, now, digest, orgId, audit, notify, date, integer, str, fail, json, requireSuper, type Actor, type Db } from "./server";
 import { localDate } from "./work";
 import { workDataset, workforceEnabled } from "./workforce";
 import { taskDataset, tasksEnabled } from "./tasks";
@@ -14,18 +14,25 @@ export async function recordSignInFailure(db: Db, account: string, status: numbe
   const fingerprint = await digest(`staff-auth:${employeeId ?? account}`);
   const at = now();
   const cutoff = new Date(Date.now() - 15 * 60_000).toISOString();
-  await db.transaction(async tx => {
+  const alertRecipient = await db.transaction(async tx => {
     await one(tx,"SELECT id FROM organizations WHERE id=? FOR UPDATE",orgId);
     const employee = await one<{id:string}>(tx,`SELECT id FROM employees WHERE org_id=? AND ${employeeId ? "id" : username ? "login_username" : "email"}=?`,orgId,employeeId ?? account);
     const action = status === 429 ? "Sign-in rate limited" : "Sign-in failed";
     const recent = await one<{n:number}>(tx,`SELECT count(*)::int AS n FROM staff_security_events
       WHERE org_id=? AND fingerprint=? AND created_at>=? AND action=?`,orgId,fingerprint,cutoff,action);
-    if (status === 429 && recent?.n) return;
+    if (status === 429 && recent?.n) return null;
     const record = (event: string) => run(tx,`INSERT INTO staff_security_events(id,org_id,employee_id,fingerprint,action,created_at)
       SELECT ?,id,?,?,?,? FROM organizations WHERE id=?`,id(),employee?.id??null,fingerprint,event,at,orgId);
     await record(action);
-    if (recent?.n === 4 && status === 401) await record("Repeated sign-in failures");
+    if (recent?.n === 4 && status === 401) {
+      await record("Repeated sign-in failures");
+      return employee?.id ?? null;
+    }
+    return null;
   });
+  if (alertRecipient && await one(db,"SELECT id FROM employees WHERE id=? AND org_id=? AND status='Active' AND employment_status<>'Ended'",alertRecipient,orgId)) {
+    await notify(db,alertRecipient,"Repeated sign-in attempts","Several sign-in attempts did not succeed. Review your account access if this was unexpected.","/staff/profile").run().catch(()=>undefined);
+  }
 }
 
 export async function auditExplorer(db: Db, actor: Actor, params: URLSearchParams) {

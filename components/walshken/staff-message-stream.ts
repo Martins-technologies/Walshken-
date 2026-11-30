@@ -1,9 +1,10 @@
 "use client";
 
 import {useCallback,useEffect,useRef,useState} from "react";
+import type { StaffPresenceStatus } from "@/lib/walshken/staff-presence";
 
-export type StaffChatPresence={online:boolean|null;lastSeen:string|null};
-export type StaffChatPresencePreferences={showOnline:boolean;showLastSeen:boolean};
+export type StaffChatPresence={online:boolean|null;lastSeen:string|null;status?:StaffPresenceStatus|null;statusText?:string|null};
+export type StaffChatPresencePreferences={showOnline:boolean;showLastSeen:boolean;statusEnabled?:boolean;status?:StaffPresenceStatus;statusText?:string};
 type Activity={presence:Record<string,StaffChatPresence>;typing:string[];preferences:StaffChatPresencePreferences};
 type Batch={conversation:string;delivered:Set<string>;read:Set<string>;knownDelivered:Set<string>;knownRead:Set<string>;timer?:number;busy:boolean;failures:number};
 const initialActivity={presence:{},typing:[],preferences:null};

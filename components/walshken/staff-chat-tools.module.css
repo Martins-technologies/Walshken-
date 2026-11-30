@@ -36,6 +36,11 @@
 .toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: .3rem; margin-block: .25rem; }
 .toolbar button { min-height: 1.7rem; }
 .typing { font-size: .73rem; color: #42577a; margin-block: .2rem 0; }
+.readership { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: .5rem; }
+.readership div { padding: .6rem; border: 1px solid #dce6f1; border-radius: .48rem; }
+.readership dt { font-size: .8rem; color: #4d617e; }
+.readership dd { margin: 0; font-weight: 700; font-size: 1.15rem; }
+.mentionPicker { max-height: min(14rem,32dvh); overflow-y: auto; overscroll-behavior: contain; }
 @media(max-width:560px) {
   .resultList li { align-items: start; }
   .smallButton,.threadFlag { min-height: 2rem; }

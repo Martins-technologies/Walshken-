@@ -70,8 +70,15 @@ export async function verifyCompletion({db,request,admin,staff,hr,person,adminId
  await insert("INSERT INTO doc_chat_uploads(document_id,org_id,conversation_id,message_id,recipient_ids) VALUES(?,'walshken',?,?,?::text[])",
   document,conversation,attachedMessage,[staffId]);
  await insert("INSERT INTO staff_chat_message_metadata(org_id,conversation_id,message_id,format) VALUES('walshken',?,?,'formatted')",conversation,attachedMessage);
+ const additionalMessage=randomUUID();
+ await insert("INSERT INTO messages(id,conversation_id,sender_id,body,created_at) VALUES(?,?,?,?,?)",
+  additionalMessage,conversation,adminId,'Retain this message after an additional reference is disposed',stamp);
+ await insert("INSERT INTO staff_chat_message_attachments(org_id,conversation_id,message_id,document_id,position) VALUES('walshken',?,?,?,2)",
+  conversation,additionalMessage,document);
  const job=await dispose('Documents');assert.equal(await db.prepare('SELECT id FROM doc_entries WHERE id=?',[document]).first(),null);assert.equal(await db.prepare('SELECT id FROM doc_versions WHERE id=?',[version]).first(),null);assert.equal((await db.prepare('SELECT state FROM staff_source_disposals WHERE id=?',[job]).first()).state,'Cleanup pending');
  assert.equal(await db.prepare('SELECT document_id FROM doc_chat_uploads WHERE document_id=?',[document]).first(),null);
+ assert.equal(await db.prepare('SELECT message_id FROM staff_chat_message_attachments WHERE document_id=?',[document]).first(),null);
+ assert.equal((await db.prepare('SELECT body FROM messages WHERE id=?',[additionalMessage]).first()).body,'Retain this message after an additional reference is disposed');
  assert.deepEqual(await db.prepare('SELECT body,document_id FROM messages WHERE id=?',[attachedMessage]).first(),{body:'Retain the surrounding chat text',document_id:null});
  assert.ok(await db.prepare('SELECT message_id FROM staff_chat_message_metadata WHERE message_id=?',[attachedMessage]).first());
  const transport=globalThis.fetch;let reject=true,deletions=0;globalThis.fetch=async(input,options)=>{const req=input instanceof Request?input:new Request(input,options);assert.equal(req.method,'DELETE');assert(req.url.includes(key));if(reject)return new Response('<Error><Code>AccessDenied</Code></Error>',{status:403});deletions++;return new Response(null,{status:204});};try{await call('cleanup',{id:job});assert.equal((await db.prepare('SELECT state FROM staff_source_disposals WHERE id=?',[job]).first()).state,'Cleanup pending');reject=false;await call('cleanup',{id:job});assert.equal(deletions,1);assert.equal((await db.prepare('SELECT state FROM staff_source_disposals WHERE id=?',[job]).first()).state,'Completed');}finally{globalThis.fetch=transport;}

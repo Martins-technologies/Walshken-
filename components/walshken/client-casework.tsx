@@ -94,7 +94,10 @@ function CasePrivacy({data,submit}:{data:PrivacyData;submit:Action}){
 }
 
 function CaseDetails({data,submit,refresh}:{data:DetailData;submit:Action;refresh:()=>void}){
-  const [tab,setTab]=useState(()=>typeof window!=="undefined"&&new URLSearchParams(window.location.search).get("tab")==="communication"?"communication":"activity");
+  const [tab,setTab]=useState(()=>{
+    const requested=typeof window!=="undefined"?new URLSearchParams(window.location.search).get("tab"):null;
+    return requested==="communication"||requested==="appointments"?requested:"activity";
+  });
   const row=data.case, additions={case:row.id,revision:row.revision};
   const staffOptions=data.employees.map(person=>[person.id,`${person.name} · ${person.employee_no}`] as const);
   return <div className={styles.details}>

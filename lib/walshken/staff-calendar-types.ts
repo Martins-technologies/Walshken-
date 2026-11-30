@@ -3,6 +3,7 @@ export const calendarTypes = {
   task: "Tasks and deadlines",
   project: "Project deadlines",
   meeting: "Meetings and calls",
+  appointment: "Client appointments",
   leave: "Approved leave",
   absence: "Absences",
   statutory: "Statutory holidays",

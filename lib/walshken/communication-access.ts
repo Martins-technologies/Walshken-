@@ -1,5 +1,6 @@
-import { all, canManage, canSuper, fail, json, one, requireStaff, str, type Actor, type Db } from "./server";
+import { all, AppError, canManage, canSuper, fail, json, one, requireStaff, str, type Actor, type Db } from "./server";
 import { permissionScope, staffReadinessEnabled, type StaffAction, type StaffPermission } from "./staff-permissions";
+import { requireStaffFeature } from "./workspace-authorization";
 
 export const communicationGovernanceEnabled = () => process.env.WALSHKEN_MANAGEMENT_COMMS_ENABLED === "1";
 export const communicationOversightActions = {
@@ -149,7 +150,9 @@ export async function checkDirect(db: Db, actor: Actor, data: Record<string, unk
 
 export async function communicationPeople(db: Db, actor: Actor, data: Record<string, unknown>) {
   requireStaff(actor);
+  requireStaffFeature(actor,"direct","create");
   const query = str(data.query, "employee search", 100, false);
+  const target = str(data.employee, "recipient", 80, false);
   const peers = directPeers(actor);
   const rows = await all(db, `SELECT e.id,e.name,e.title,departments.names AS department, ${supportMember("e")} AS support
     FROM employees e CROSS JOIN LATERAL (
@@ -158,9 +161,17 @@ export async function communicationPeople(db: Db, actor: Actor, data: Record<str
     ) departments
     WHERE e.org_id=? AND e.id<>? AND e.status='Active' AND e.employment_status<>'Ended' AND e.role<>'guest'
     AND (${peers.sql}) AND ${visibleInCommunicationDirectory()}
+    AND (?='' OR e.id=?)
     AND (?='' OR strpos(lower(e.name),lower(?))>0 OR strpos(lower(COALESCE(departments.names,'')),lower(?))>0)
     ORDER BY e.name,e.id LIMIT 40`,
-  actor.org_id, actor.id, ...peers.args, query, query, query);
+  actor.org_id, actor.id, ...peers.args, target, target, query, query, query);
+  if (target && rows.length) {
+    try { await directPeer(db, actor, target); }
+    catch (error) {
+      if (error instanceof AppError && error.status === 404) return json({ rows: [] });
+      throw error;
+    }
+  }
   return json({ rows });
 }
 

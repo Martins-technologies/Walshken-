@@ -233,7 +233,7 @@ export function StaffCalendar({ data, refresh, setQuery }: { data: StaffCalendar
             {data.mode !== "employee" && <p><Users size={15} /> {focusedEntry.people.map(id => staffNames.get(id)).filter(Boolean).join(", ")}</p>}
             {focusedEntry.status && <p className="sc-detail-status">{focusedEntry.status}</p>}
             {focusedEntry.href && <a className="sc-btn sc-primary" href={focusedEntry.href}>{
-              focusedEntry.kind === "project" ? "Open project" : focusedEntry.kind === "task" ? "Open task" : focusedEntry.kind === "meeting" ? "Open meeting" : "View record"
+              focusedEntry.kind === "project" ? "Open project" : focusedEntry.kind === "task" ? "Open task" : focusedEntry.kind === "meeting" ? "Open meeting" : focusedEntry.kind === "appointment" ? "Open client appointments" : "View record"
             } <ArrowUpRight size={15} aria-hidden="true"/></a>}
           </div>}
           {focusEvents.length ? <ul className="sc-agenda">{focusEvents.map(agendaEvent)}</ul> : <p className="sc-empty">No events match this day.</p>}

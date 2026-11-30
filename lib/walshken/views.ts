@@ -28,10 +28,10 @@ import { meetingInvitesEnabled } from "./meeting-invitations";
 import { adminNav, staffNav } from "./catalog";
 import { messageViews, teamOptions } from "./collaboration";
 import { clientPortalEnabled } from "./client-feature";
-import { all, canManage, canPayroll, canSuper, fail, json, loadCatalog, needsStaffMfa, now, one, requireStaff, requireSuper, scope, staffMfaRequired, type Actor, type Db, type Row } from "./server";
+import { all, canManage, canPayroll, canSuper, fail, integer, json, loadCatalog, needsStaffMfa, now, one, requireStaff, requireSuper, scope, staffMfaRequired, str, type Actor, type Db, type Row } from "./server";
 import { staffIdentityEnabled } from "./staff-identity-policy";
 import { localDate, timeRows } from "./work";
-import { staffDirectoryPeople } from "./staff-search-directory";
+import { directoryCanMessage, staffDirectoryAvatar, staffDirectoryPeople } from "./staff-search-directory";
 
 const known = new Set<string>([...staffNav.flatMap((group)=>group.items.map((item)=>item[0])),...adminNav.map((item)=>item[0])]);
 export function canOpen(actor:Actor,section:string){
@@ -152,10 +152,31 @@ export async function view(db:Db,actor:Actor,section:string,params:URLSearchPara
     return json({tasks,shifts,meetings:events,leave,holidays});
   }
   if(section==="directory") {
-    const employee = (params.get("employee") ?? "").slice(0,80);
-    return json({rows:await staffDirectoryPeople(db,actor,"",employee?1:200,employee),directoryTarget:Boolean(employee)});
+    const photo = str(params.get("photo"), "employee", 80, false);
+    if (photo) return staffDirectoryAvatar(db, actor, photo);
+    const employee = str(params.get("employee"), "employee", 80, false);
+    const query = str(params.get("q"), "directory search", 100, false);
+    const page = integer(params.get("page") ?? 1, "directory page", 1, 100);
+    const pageSize = 24;
+    const found = await staffDirectoryPeople(db, actor, employee ? "" : query, employee ? 1 : pageSize + 1,
+      employee, employee ? 0 : (page - 1) * pageSize);
+    const canMessage = Boolean(employee && found.length && canOpen(actor, "messages") && await directoryCanMessage(db, actor, employee));
+    return json({ rows: found.slice(0,pageSize), directoryTarget: Boolean(employee),
+      directory: { query, page, hasMore: page < 100 && found.length > pageSize, canMessage } });
   }
-  if(section==="notifications") return json({rows:await notifications(db,actor),notificationEmail:await notificationEmailData(db,actor)});
+  if(section==="notifications") {
+    const page=integer(params.get("page")??"1","notification page",1,500);
+    const filter=params.get("status")==="unread" ? "unread" : "all";
+    const pageSize=30;
+    const [found,unread,notificationEmail]=await Promise.all([
+      all(db,`SELECT id,title,body,href,read_at,created_at FROM notifications WHERE employee_id=?
+        AND (?='all' OR read_at IS NULL) ORDER BY created_at DESC,id DESC LIMIT ? OFFSET ?`,actor.id,filter,pageSize+1,(page-1)*pageSize),
+      one<{count:number}>(db,"SELECT count(*)::int AS count FROM notifications WHERE employee_id=? AND read_at IS NULL",actor.id),
+      notificationEmailData(db,actor),
+    ]);
+    return json({rows:found.slice(0,pageSize),notificationEmail,notificationPage:{page,filter,
+      next:page<500&&found.length>pageSize,unread:unread?.count??0}});
+  }
   if(section==="messages") return messageViews(db,actor);
   if(section==="calls") return meetingViews(db,actor);
   if(section==="documents"||section==="document-security"){

@@ -39,7 +39,7 @@ function adminCaseScope(actor: Actor): CasePermissions {
   };
 }
 
-function caseScope(actor: Actor): CasePermissions {
+export function staffCaseScope(actor: Actor): CasePermissions {
   const admin = adminCaseScope(actor);
   return { sql:`(c.assigned_employee_id=? OR (${admin.sql}))`, args:[actor.id,...admin.args] };
 }
@@ -54,7 +54,7 @@ export async function clientCaseFor(db: Db, customerId: string, caseId: string, 
 export async function staffCaseFor(db: Db, actor: Actor, caseId: string, lock=false) {
   requireClientCases();
   requireStaff(actor);
-  const allowed = caseScope(actor);
+  const allowed = staffCaseScope(actor);
   const row = await one<ClientCase>(db,`SELECT c.*,c.application_submitted_on::text AS application_submitted_on
     FROM client_cases c WHERE c.id=? AND c.org_id=? AND ${allowed.sql}${lock?" FOR UPDATE OF c":""}`,
     caseId,actor.org_id,...allowed.args);
@@ -122,7 +122,7 @@ export async function staffCaseView(db:Db,actor:Actor,target:string,search="") {
   requireClientCases();
   requireStaff(actor);
   if (!target) {
-    const allowed = caseScope(actor), query=str(search,"case search",100,false).toLowerCase();
+    const allowed = staffCaseScope(actor), query=str(search,"case search",100,false).toLowerCase();
     const [cases,registrations] = await Promise.all([
       all(db,`SELECT c.id,c.reference,c.title,c.service,c.country,c.assigned_employee_id,c.representative_name,
         c.internal_status,c.client_status,c.revision,c.created_at,c.updated_at,client.name AS customer_name

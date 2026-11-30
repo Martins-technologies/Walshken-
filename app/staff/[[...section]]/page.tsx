@@ -10,7 +10,7 @@ import { canOpen } from "@/lib/walshken/views";
 import { staffIdentityEnabled } from "@/lib/walshken/staff-identity-policy";
 
 export const dynamic = "force-dynamic";
-export const metadata = { title: "Staff workspace", robots: { index: false, follow: false } };
+export const metadata = { title: "Staff workspace", robots: { index: false, follow: false }, manifest: "/staff/manifest.webmanifest" };
 
 export default async function Staff({ params }: { params: Promise<{ section?: string[] }> }) {
   const {section:parts}=await params;

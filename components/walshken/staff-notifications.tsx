@@ -4,7 +4,7 @@ import { useEffect, useState } from "react";
 import { Icon } from "./brand";
 import { api, Panel } from "./ui";
 
-type Pulse = { unread: number; latest: { id: string; createdAt: string } | null };
+type Pulse = { unread: number; latest: { id: string; createdAt: string } | null; browserQuiet?: boolean };
 const notificationPath = "/staff/notifications";
 const preferencesChanged = "walshken:staff-notification-preferences";
 const inboxChanged = "walshken:staff-notification-inbox";
@@ -38,7 +38,7 @@ export function StaffNotificationBell({ employeeId }: { employeeId: string }) {
         previous = next;
         if (!prior || !next.latest || next.latest.id === prior.latest?.id ||
             (next.unread <= prior.unread && next.latest.createdAt <= (prior.latest?.createdAt ?? ""))) return;
-        if (!desktopSupported() || Notification.permission !== "granted" || !browserPreference(employeeId)) return;
+        if (next.browserQuiet || !desktopSupported() || Notification.permission !== "granted" || !browserPreference(employeeId)) return;
         const alert = new Notification("Walshken", {
           body: "You have a new update in your staff workspace.",
           tag: `walshken-staff-${next.latest.id}`,

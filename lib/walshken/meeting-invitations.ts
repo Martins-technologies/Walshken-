@@ -62,11 +62,21 @@ export function canConfigureMeetingGuests(actor: Actor) {
   return actor.role !== "guest" && rules.some(r => r.effect === "allow") && !rules.some(r => r.effect === "deny");
 }
 
-export function meetingGuestAddresses(input: unknown): string[] {
+type GuestRecipient = { address: string; name: string };
+
+export function meetingGuestRecipients(input: unknown): GuestRecipient[] {
   if (input === undefined || input === "") return [];
   const parts = typeof input === "string" ? input.split(/[\n;,]+/).map(v => v.trim()).filter(Boolean) : input;
   if (!Array.isArray(parts) || parts.length > 30) return fail(400, "Enter at most 30 external email addresses.");
-  return [...new Set(parts.map(email))];
+  const recipients = new Map<string, GuestRecipient>();
+  for (const part of parts) {
+    const text = str(part, "external recipient", 360);
+    const named = /^([^<>]+)<([^<>]+)>$/.exec(text);
+    const address = email(named ? named[2] : text);
+    const name = named ? str(named[1], "external participant name", 100) : "";
+    if (!recipients.has(address) || name) recipients.set(address, {address, name});
+  }
+  return [...recipients.values()];
 }
 
 export function guestMeetingFields(data: Record<string, unknown>, actor: Actor) {
@@ -130,25 +140,25 @@ async function queueReminder(db: Db, guest: Guest, meeting: GuestMeeting) {
   if (at > now()) await queueGuestEmail(db, guest, "Reminder", meeting.guest_revision, at);
 }
 
-export async function inviteMeetingGuests(db: Db, actor: Actor, meeting: GuestMeeting, addresses: string[]) {
-  if (!addresses.length) return 0;
+export async function inviteMeetingGuests(db: Db, actor: Actor, meeting: GuestMeeting, recipients: GuestRecipient[]) {
+  if (!recipients.length) return 0;
   await requireMeetingGuestInviter(db, actor);
   const [internal, external] = await Promise.all([
     one<{ n: number }>(db, "SELECT count(*)::int AS n FROM meeting_members WHERE meeting_id=? AND removed_at IS NULL", meeting.id),
     all<Guest>(db, "SELECT * FROM staff_meeting_guests WHERE meeting_id=? AND org_id=?", meeting.id, actor.org_id),
   ]);
   const openAddresses = new Set(external.filter(item => !item.revoked_at && item.rsvp !== "Declined").map(item => item.email));
-  const fresh = addresses.filter(addr => !openAddresses.has(addr));
+  const fresh = recipients.filter(recipient => !openAddresses.has(recipient.address));
   if ((internal?.n ?? 0) + openAddresses.size + fresh.length > 100) return fail(409, "A meeting can have no more than 100 total participants.");
-  for (const addr of fresh) {
-    if (await one(db, "SELECT id FROM employees WHERE org_id=? AND lower(email)=? AND role<>'guest'", actor.org_id, addr)) {
+  for (const {address,name} of fresh) {
+    if (await one(db, "SELECT id FROM employees WHERE org_id=? AND lower(email)=? AND role<>'guest'", actor.org_id, address)) {
       return fail(400, "Add your organization's staff via the internal participant selector.");
     }
     const nonce = id();
-    const row = await one<Guest>(db, `INSERT INTO staff_meeting_guests(id,org_id,meeting_id,email,token_nonce,invited_by,created_at,expires_at)
-      VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(meeting_id,email) DO UPDATE SET name='',token_nonce=excluded.token_nonce,invited_by=excluded.invited_by,
+    const row = await one<Guest>(db, `INSERT INTO staff_meeting_guests(id,org_id,meeting_id,email,name,token_nonce,invited_by,created_at,expires_at)
+      VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(meeting_id,email) DO UPDATE SET name=excluded.name,token_nonce=excluded.token_nonce,invited_by=excluded.invited_by,
       expires_at=excluded.expires_at,session_hash=NULL,rsvp='Invited',rsvp_at=NULL,requested_at=NULL,admitted_at=NULL,revoked_at=NULL,
-      recording_consent=NULL,consent_at=NULL,can_publish=1,can_share=0 RETURNING *`, id(), actor.org_id, meeting.id, addr, nonce, actor.id, now(), meeting.ends_at);
+      recording_consent=NULL,consent_at=NULL,can_publish=1,can_share=0 RETURNING *`, id(), actor.org_id, meeting.id, address, name, nonce, actor.id, now(), meeting.ends_at);
     if (!row) return fail(503, "Could not save the external invitation.");
     await queueGuestEmail(db, row, "Invitation", meeting.guest_revision);
     await queueReminder(db, row, meeting);

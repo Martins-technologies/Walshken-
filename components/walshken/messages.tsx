@@ -1,107 +1,67 @@
 "use client";
 
-import { useCallback, useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { countries, messageReactions } from "@/lib/walshken/catalog";
+import { staffPresenceLabels, type StaffPresenceStatus } from "@/lib/walshken/staff-presence";
+import { chatAttachmentLimit, chatVoiceMime } from "@/lib/walshken/chat-file-settings";
 import { Icon } from "./brand";
 import { ActionForm, api, dateText, Empty, initials, options, Quick, Status, Table, value, type Field, type RecordRow } from "./ui";
 import type { ViewData } from "./workspace-views";
 import type { Viewer } from "./workspace";
 import { CommunicationManagement, communicationManagementDialogClass } from "./communication-management";
-import { ChatAttachmentPreview, ChatAvatar, ChatMetadataForm, ChatProfilePhoto, ChatReportQueue, ChatRichBody, ChatTools, DiscoverChannels, ReportMessageForm, type ChatDecoration } from "./staff-chat-tools";
-import { useStaffMessageStream } from "./staff-message-stream";
+import { AnnouncementReadership, ChatAttachmentPreview, ChatDialog, ChatAvatar, ChatMetadataForm, ChatProfilePhoto, ChatReportQueue, ChatRichBody, ChatTools, DiscoverChannels, NamedMentionPicker, ReportMessageForm, type ChatDecoration } from "./staff-chat-tools";
+import { useStaffMessageStream, type StaffChatPresence } from "./staff-message-stream";
+import { shiftChatMentions, useStaffChatDraft } from "./use-staff-chat-drafts";
+import { ChatDocumentPicker, ChatLinkPreview, ChatSharedContent, ChatVoicePlayback, ChatVoiceRecorder, useChatFiles, type ChatDocument } from "./chat-files";
 import { staffFeatureAllowed } from "@/lib/walshken/workspace-features";
 import styles from "./messages-governance.module.css";
 import tools from "./staff-chat-tools.module.css";
+import layout from "./staff-chat-layout.module.css";
+import { ChatCallButtons } from "./chat-call-buttons";
+import { StaffTeamDiscovery } from "./staff-team-discovery";
+import { MessageLanguageTools, messageLanguageToolsAvailable } from "./message-language-tools";
+import { clearStaffChatUnread, scheduleStaffMessage, StaffChatMessageActions, StaffChatQuickViews, StaffChatScheduleButton } from "./staff-chat-productivity";
 
-type ChatDocument = { id: string; name: string; mime?:string };
 type ChatData = ViewData & {communicationGovernanceEnabled?:boolean;communicationOversight?:boolean;chatExtrasEnabled?:boolean;
   chatPreferences?:RecordRow[];chatMetadata?:RecordRow[];chatTeams?:RecordRow[];chatAvatars?:RecordRow[];chatPendingReports?:number;
-  realtimeEnabled?:boolean;projectChannelSync?:boolean;directEnabled?:boolean};
+  realtimeEnabled?:boolean;projectChannelSync?:boolean;directEnabled?:boolean;draftsEnabled?:boolean;staffTeamLifecycleEnabled?:boolean;staffTeamMembershipAllowed?:boolean;productivityEnabled?:boolean};
+function presenceLabel(activity: StaffChatPresence | undefined, zone: string) {
+  if (!activity) return "";
+  if (activity.status) return staffPresenceLabels[activity.status];
+  if (activity.online) return "Online";
+  if (activity.lastSeen) return "Last seen " + dateText(activity.lastSeen, true, zone);
+  return activity.online === false ? "Offline" : "";
+}
 type Thread = {rows:RecordRow[];members:RecordRow[];next:string|null;chatModerator?:boolean;chatModerators?:string[];chatPeerRestricted?:boolean;
-  chatAvatars?:string[];receipts?:Record<string,{delivered:number;read:number;deliveredBy:string[];readBy:string[]}>};
+  chatAvatars?:string[];receipts?:Record<string,{delivered:number;read:number;deliveredBy:string[];readBy:string[]}>;
+  attachments?:Record<string,ChatDocument[]>};
 const emptyThread:Thread={rows:[],members:[],next:null};
-const administrator=(actor:Viewer)=>actor.role==="super_admin"||actor.role==="admin";
-const groupName=(kind:unknown)=>kind==="Direct"?"Direct message":kind==="Private"?"Management":kind==="External"?"Guest conversation":String(kind??"Group");
-const field=(name:string,label:string,type="text"):Field=>({name,label,type,required:true});
+const mobileLayout = "(max-width: 720px)";
 
-function ChatDialog({title,onClose,children,className,dismissible=true}:{title:string;onClose:()=>void;children:ReactNode;className?:string;dismissible?:boolean}) {
-  const dialog=useRef<HTMLDialogElement>(null);
-  const heading=useId();
-  useEffect(()=>{
-    const node=dialog.current;
-    node?.showModal();
-    node?.querySelector<HTMLElement>("[data-dialog-initial-focus]")?.focus();
-    return()=>node?.close();
-  },[]);
-  return <dialog ref={dialog} className={className ? `chat-dialog ${className}` : "chat-dialog"} aria-labelledby={heading} onCancel={event=>{
-    event.preventDefault();
-    if(dismissible)onClose();
-  }} onClick={event=>{
-    if(!dismissible||event.target!==event.currentTarget)return;
-    const {left,top,right,bottom}=event.currentTarget.getBoundingClientRect();
-    if(event.clientX<left||event.clientX>right||event.clientY<top||event.clientY>bottom)onClose();
-  }}>
-    <div className="chat-dialog-heading"><h2 id={heading}>{title}</h2><button type="button" className="icon-button" aria-label="Close dialog" disabled={!dismissible} onClick={onClose}><Icon name="close"/></button></div>
-    {children}
-  </dialog>;
+type ScrollPosition = { top: number; anchor?: string; offset?: number };
+function scrollPosition(panel: HTMLDivElement): ScrollPosition {
+  const top = panel.getBoundingClientRect().top;
+  const anchor = Array.from(panel.querySelectorAll<HTMLElement>("[data-chat-message]")).find(row => row.getBoundingClientRect().bottom > top);
+  return { top: panel.scrollTop, anchor: anchor?.dataset.chatMessage, offset: anchor ? anchor.getBoundingClientRect().top - top : undefined };
 }
 
-function DocumentPicker({conversation, onSelect, onClose}:{conversation:string;onSelect:(document:ChatDocument)=>void;onClose:()=>void}) {
-  const [query,setQuery]=useState(""),[documents,setDocuments]=useState<ChatDocument[]>([]);
-  const [busy,setBusy]=useState(true),[error,setError]=useState(""),[mayUpload,setMayUpload]=useState(false),[uploading,setUploading]=useState(false);
-  const search=useRef(0);
-
-  const load=useCallback(async (filter:string)=>{
-    const request=++search.current;
-    setBusy(true);setError("");
-    try{
-      const params=new URLSearchParams({conversation,q:filter});
-      const result=await api("messages/attachments?"+params.toString()) as {documents:ChatDocument[];mayUpload?:boolean};
-      if(search.current===request){setDocuments(result.documents);setMayUpload(Boolean(result.mayUpload));}
-    }catch(reason){
-      if(search.current===request)setError(reason instanceof Error?reason.message:"Unable to load documents.");
-    }finally{
-      if(search.current===request)setBusy(false);
-    }
-  },[conversation]);
-
-  useEffect(()=>{
-    void load("");
-    return ()=>{search.current++;};
-  },[load]);
-
-  async function upload(event:FormEvent<HTMLFormElement>){
-    event.preventDefault();
-    if(uploading||!mayUpload)return;
-    const fields=new FormData(event.currentTarget),file=fields.get("file");
-    if(!(file instanceof File)||file.size<1||file.size>3*1024*1024){setError("Choose a file up to 3 MB.");return;}
-    setUploading(true);setError("");fields.set("conversation",conversation);
-    try{onSelect(await api("messages/document-upload",fields) as ChatDocument);}
-    catch(reason){setError((reason as Error).message);}
-    finally{setUploading(false);}
+function restoreScroll(panel: HTMLDivElement, position: ScrollPosition | "latest") {
+  if (position === "latest") {
+    panel.scrollTop = panel.scrollHeight;
+    return;
   }
-
-  return <ChatDialog title="Attach a document" onClose={onClose}>
-    <p className="chat-file-help">Choose a file from Documents. Everyone in this conversation must already have access.</p>
-    <form method="post" className="chat-file-search" onSubmit={event=>{event.preventDefault();void load(query);}}>
-      <label className="chat-dialog-field">Document name<input value={query} maxLength={100} onChange={event=>setQuery(event.target.value)} /></label>
-      <button className="btn btn-outline btn-small" type="submit" disabled={busy}>Search</button>
-    </form>
-    {mayUpload&&<form className="chat-file-search" method="post" encType="multipart/form-data" onSubmit={upload}>
-      <label className="chat-dialog-field">Or upload a private file<input name="file" type="file" required accept=".pdf,.png,.jpeg,.jpg,.webp,.docx,.xlsx" disabled={uploading}/></label>
-      <button className="btn btn-outline btn-small" type="submit" disabled={uploading}>{uploading?"Validating…":"Use uploaded file"}</button>
-    </form>}
-    {error&&<p role="alert" className="form-error">{error}</p>}
-    {busy?<p role="status">Loading documents…</p>:documents.length>0&&!error?
-      <div className="chat-file-options">{documents.map(document=><button type="button" key={document.id} onClick={()=>onSelect(document)}>
-        <Icon name="file" size={20}/><span>{document.name}</span>
-      </button>)}</div>:!error&&<p>No shareable documents match. <a href="/staff/documents">Open Documents</a></p>}
-  </ChatDialog>;
+  const anchor = position.anchor && panel.querySelector<HTMLElement>(`[data-chat-message="${CSS.escape(position.anchor)}"]`);
+  panel.scrollTop = anchor && position.offset !== undefined
+    ? panel.scrollTop + anchor.getBoundingClientRect().top - panel.getBoundingClientRect().top - position.offset
+    : position.top;
 }
+const administrator=(actor:Viewer)=>actor.role==="super_admin"||actor.role==="admin";
+const groupName=(kind:unknown)=>kind==="Direct"?"Direct message":kind==="Private"?"Management":kind==="External"?"Guest conversation":kind==="Meeting"?"Meeting chat":String(kind??"Group");
+const field=(name:string,label:string,type="text"):Field=>({name,label,type,required:true});
 
 type Contact = {id:string;name:string;title:string;department:string|null;support:boolean};
 
-function DirectPicker({onOpen,onOpening}:{onOpen:(id:string)=>void;onOpening:(opening:boolean)=>void}) {
+function DirectPicker({onOpen,onOpening,recipient}:{onOpen:(id:string)=>void;onOpening:(opening:boolean)=>void;recipient?:string}) {
   const [query,setQuery]=useState(""),[contacts,setContacts]=useState<Contact[]>([]);
   const [loading,setLoading]=useState(true),[stage,setStage]=useState<"checking"|"opening"|null>(null);
   const [searchError,setSearchError]=useState(""),[openError,setOpenError]=useState("");
@@ -127,9 +87,20 @@ function DirectPicker({onOpen,onOpening}:{onOpen:(id:string)=>void;onOpening:(op
     }
   },[]);
   useEffect(()=>{
-    void search("");
+    if(!recipient)void search("");
+    else {
+      const active=++sequence.current;
+      setLoading(true);
+      api("messages/people",{employee:recipient}).then((result:{rows:Contact[]})=>{
+        if(sequence.current!==active)return;
+        setContacts(result.rows);
+        if(!result.rows.length)setSearchError("This teammate is unavailable for direct messaging.");
+      },()=>{
+        if(sequence.current===active){setContacts([]);setSearchError("This teammate is unavailable for direct messaging.");}
+      }).finally(()=>{if(sequence.current===active)setLoading(false);});
+    }
     return()=>{sequence.current++;openAttempt.current++;};
-  },[search]);
+  },[recipient,search]);
   useEffect(()=>{
     if(confirm){cancelButton.current?.focus();return;}
     if(restoreContact.current){
@@ -204,28 +175,43 @@ function DirectPicker({onOpen,onOpening}:{onOpen:(id:string)=>void;onOpening:(op
 }
 
 export function Messages({data,actor,refresh}:{data:ChatData;actor:Viewer;refresh:()=>void}) {
-  const [target,setTarget]=useState(""),[thread,setThread]=useState<Thread>(emptyThread);
+  const [target,setTarget]=useState(""),[timeline,setTimeline]=useState({ key: "", data: emptyThread });
+  const [conversationContext,setConversationContext]=useState<{id:string;rows:RecordRow[]}>({id:"",rows:[]});
+  const parentRequest=useRef({id:"",at:0,sequence:0});
+  const [recipient,setRecipient]=useState(""),[discoverTeam,setDiscoverTeam]=useState("");
+  const [quickRevision,setQuickRevision]=useState(0);
   const [history,setHistory]=useState<string[]>([]),[query,setQuery]=useState(""),[search,setSearch]=useState("");
-  const [archived,setArchived]=useState(false),[pinned,setPinned]=useState(false),[body,setBody]=useState("");
-  const [attachment,setAttachment]=useState<ChatDocument|null>(null);
-  const [reply,setReply]=useState<RecordRow|null>(null),[editing,setEditing]=useState<RecordRow|null>(null);
+  const [archived,setArchived]=useState(false),[pinned,setPinned]=useState(false);
+  const [searchTerm,setSearchTerm]=useState("");
+  const [editing,setEditing]=useState<RecordRow|null>(null),[editBody,setEditBody]=useState(""),[editFormat,setEditFormat]=useState(false);
   const [forward,setForward]=useState<RecordRow|null>(null),[dialog,setDialog]=useState(""),[kind,setKind]=useState("Direct");
   const [directOpening,setDirectOpening]=useState(false);
-  const [error,setError]=useState(""),[sending,setSending]=useState(false),[loading,setLoading]=useState(false);
+  const [error,setError]=useState(""),[sending,setSending]=useState(false),[requestLoading,setLoading]=useState(false);
+  const [unavailableKey,setUnavailableKey]=useState("");
   const [mobileThread,setMobileThread]=useState(false),[caret,setCaret]=useState(0),[mentionIndex,setMentionIndex]=useState(0);
   const [dismissMention,setDismissMention]=useState(false),[unseen,setUnseen]=useState(false);
   const [channelTab,setChannelTab]=useState("all"),[teamFilter,setTeamFilter]=useState(""),[advanced,setAdvanced]=useState(false),[emoji,setEmoji]=useState(false);
-  const [format,setFormat]=useState(false),[announcement,setAnnouncement]=useState(false),[priority,setPriority]=useState(false);
   const [threadRoot,setThreadRoot]=useState(""),[focusedMessage,setFocusedMessage]=useState(""),[feedback,setFeedback]=useState("");
-  const [report,setReport]=useState<RecordRow|null>(null),[attachmentPreview,setAttachmentPreview]=useState<RecordRow|null>(null);
-  const editor=useRef<HTMLTextAreaElement>(null),scroller=useRef<HTMLDivElement>(null);
-  const sequence=useRef(0),busy=useRef(false),latest=useRef(""),lastRead=useRef(""),draft=useRef<{signature:string;id:string}|null>(null);
+  const [report,setReport]=useState<RecordRow|null>(null),[attachmentPreview,setAttachmentPreview]=useState<ChatDocument|null>(null);
+  const editor=useRef<HTMLTextAreaElement>(null),scroller=useRef<HTMLDivElement>(null),heading=useRef<HTMLHeadingElement>(null);
+  const workspace=useRef<HTMLElement>(null),conversationSearch=useRef<HTMLInputElement>(null),lastSelection=useRef<HTMLButtonElement|null>(null);
+  const positions=useRef(new Map<string,ScrollPosition>()),plannedScroll=useRef<{ key:string; position:ScrollPosition|"latest" }|null>(null);
+  const sequence=useRef(0),busy=useRef(""),latest=useRef(""),lastRead=useRef(""),sendRequests=useRef(new Map<string,{signature:string;id:string}>());
   const before=history.at(-1)??"";
-  const key=JSON.stringify([target,search,before,pinned,threadRoot,focusedMessage]);
+  const key=JSON.stringify([target,searchTerm,before,pinned,threadRoot,focusedMessage]);
   const activeKey=useRef(key);
-  const activeTarget=useRef(target);
+  const composerKeyScope=JSON.stringify([target,threadRoot]);
+  const activeComposer=useRef(composerKeyScope);
   activeKey.current=key;
-  activeTarget.current=target;
+  activeComposer.current=composerKeyScope;
+  const thread=timeline.key===key?timeline.data:emptyThread;
+  const loading=requestLoading||Boolean(target&&timeline.key!==key&&unavailableKey!==key);
+  const {draft:composition,status:draftStatus,update:updateDraft,flush:flushDraft,discardRevoked,retry:retryDraft}=useStaffChatDraft(target,threadRoot,Boolean(data.draftsEnabled));
+  const {attachments,reply,announcement,priority}=composition;
+  const body=editing?editBody:composition.body;
+  const format=editing?editFormat:composition.formatted;
+  const setBody=(text:string)=>{if(editing)setEditBody(text);else updateDraft(current=>({body:text,mentions:shiftChatMentions(current,text)}));};
+  const setFormat=(formatted:boolean)=>{if(editing)setEditFormat(formatted);else updateDraft({formatted});};
   const current=data.rows?.find(row=>row.id===target);
   const isAdmin=administrator(actor);
   const policy=data.communicationPolicy;
@@ -233,27 +219,34 @@ export function Messages({data,actor,refresh}:{data:ChatData;actor:Viewer;refres
   const extras=Boolean(data.chatExtrasEnabled),preferences=new Map((data.chatPreferences??[]).map(row=>[row.conversation_id,row])),metadata=new Map((data.chatMetadata??[]).map(row=>[row.conversation_id,row]));
   const photos=new Map((data.chatAvatars??[]).map(row=>[row.conversation_id,String(row.employee_id)])),memberPhotos=new Set(thread.chatAvatars??[]);
   const currentPref=preferences.get(target),currentMeta=metadata.get(target);
-  const canManageMetadata=extras&&!!thread.chatModerator&&current?.kind!=="Direct"&&current?.kind!=="External";
+  const canManageMetadata=extras&&!!thread.chatModerator&&current?.kind!=="Direct"&&current?.kind!=="External"&&current?.kind!=="Meeting";
   const canAssignModerator=canManageMetadata&&(actor.role==="super_admin"||current?.created_by===actor.id);
   const canAnnounce=canManageMetadata&&staffFeatureAllowed(actor,"announcements","create")&&!threadRoot&&!focusedMessage;
-  const canMembers=isAdmin||Boolean(thread.chatModerator)||(actor.role!=="guest"&&current?.kind!=="External"&&
-    (data.memberManagement==="Members"||(current?.created_by===actor.id&&data.memberManagement!=="Super Admin")));
+  const canMembers=current?.kind!=="Meeting"&&(isAdmin||Boolean(thread.chatModerator)||(actor.role!=="guest"&&current?.kind!=="External"&&
+    (data.memberManagement==="Members"||(current?.created_by===actor.id&&data.memberManagement!=="Super Admin"))));
   const canPin=isAdmin||current?.created_by===actor.id||Boolean(thread.chatModerator);
-  const canRemoveGroup=current&&current.kind!=="Direct"&&actor.role!=="guest"
+  const canRemoveGroup=current&&current.kind!=="Direct"&&current.kind!=="Meeting"&&actor.role!=="guest"
     &&(actor.role==="super_admin"||current.created_by===actor.id&&(current.kind!=="External"||isAdmin));
   const escapedQuery=body.slice(0,caret).match(/(?:^|\s)@([^@\n]{0,60})$/);
   const suggestions=!editing&&!dismissMention&&escapedQuery
     ?members.filter(member=>member.id!==actor.id&&value(member,"name").toLowerCase().includes(escapedQuery[1].toLowerCase())).slice(0,6):[];
-  const inHistory=!!before||!!search||pinned||!!focusedMessage;
+  const inHistory=!!before||!!searchTerm||pinned||!!focusedMessage;
   const people=(data.staff??[]).filter(row=>row.id!==actor.id&&(kind==="External"||row.role!=="Guest"));
   const teams=data.chatTeams??[];
   const channels=(data.rows??[]).filter(row=>Boolean(row.archived)===archived&&value(row,"title").toLowerCase().includes(query.toLowerCase())
     &&(channelTab!=="favorites"||Boolean(preferences.get(row.id)?.favorite))
+    &&(channelTab!=="meetings"||row.kind==="Meeting")
     &&(channelTab!=="chats"||row.kind==="Direct"||row.kind==="Group"||row.kind==="External")
-    &&(channelTab!=="channels"||!["Direct","Group","External"].includes(String(row.kind))||Boolean(metadata.get(row.id)?.team_id))
+    &&(channelTab!=="channels"||!["Direct","Group","External","Meeting"].includes(String(row.kind))||Boolean(metadata.get(row.id)?.team_id))
     &&(!teamFilter||metadata.get(row.id)?.team_id===teamFilter))
     .sort((first,second)=>Number(Boolean(preferences.get(second.id)?.favorite))-Number(Boolean(preferences.get(first.id)?.favorite)));
-  const destinations=(data.rows??[]).filter(row=>row.id!==target&&row.kind!=="External");
+  const destinations=(data.rows??[]).filter(row=>row.id!==target&&row.kind!=="External"&&row.kind!=="Meeting");
+  const addFiles=useCallback((documents:ChatDocument[])=>{
+    updateDraft(current=>({attachments:[...new Map([...current.attachments,...documents].map(file=>[file.id,file])).values()].slice(0,chatAttachmentLimit)}));
+  },[updateDraft]);
+  const {uploadFiles,uploading,error:fileError}=useChatFiles(target,chatAttachmentLimit-attachments.length,addFiles,composerKeyScope);
+  const canAttach=Boolean(current&&data.messageDocumentsEnabled&&current.kind!=="External"&&!editing&&!sending&&!thread.chatPeerRestricted);
+  const actionMessage=dialog.startsWith("actions:")?thread.rows.find(row=>row.id===dialog.slice(8)):undefined;
   const pending=data.pendingGroups??[];
   const removedGroups=data.removedGroups??[];
   const creationKinds=[...(data.directEnabled===false?[]:["Direct"]),...(data.groups??[])];
@@ -262,51 +255,109 @@ export function Messages({data,actor,refresh}:{data:ChatData;actor:Viewer;refres
   useEffect(()=>{
     const params=new URLSearchParams(window.location.search),requested=params.get("conversation");
     if(requested){setTarget(requested);setMobileThread(true);}
+    if(requested&&params.get("thread"))setThreadRoot(params.get("thread")??"");
     if(params.get("message"))setFocusedMessage(params.get("message")??"");
+    const employee=params.get("recipient");
+    if(employee&&data.directEnabled!==false&&actor.role!=="guest"){setRecipient(employee);setKind("Direct");setDialog("new");}
     if(params.get("reports")==="1"&&actor.role==="super_admin")setDialog("reports");
-    const requestedTeam=params.get("team");
+    const requestedTeam=params.get("team"), discover=params.get("discoverTeam");
     if(requestedTeam){setChannelTab("channels");setTeamFilter(requestedTeam);}
+    if(discover&&data.staffTeamLifecycleEnabled){setDiscoverTeam(discover);setDialog("discover-teams");}
   },[]);
 
+  useEffect(() => {
+    const timer = window.setTimeout(() => setSearchTerm(search.trim()), 230);
+    return () => window.clearTimeout(timer);
+  }, [search]);
+
+  const activeTimeline=useRef("");
   const load=useCallback(async(showLoading=false)=>{
-    if(!target||busy.current&&!showLoading)return;
+    if(!target||busy.current===key&&!showLoading)return;
     const request=++sequence.current;
     const requestKey=key;
-    busy.current=true;
+    busy.current=key;
     if(showLoading)setLoading(true);
     try {
-      const params=new URLSearchParams({q:search,before,pinned:pinned?"1":"0"});
+      const params=new URLSearchParams({q:searchTerm,before,pinned:pinned?"1":"0"});
       if(threadRoot)params.set("thread",threadRoot);
       if(focusedMessage)params.set("focus",focusedMessage);
-      const result=await api(`conversation/${encodeURIComponent(target)}?${params}`) as Thread;
+      const response=await fetch(`/api/workspace/conversation/${encodeURIComponent(target)}?${params}`,{cache:"no-store",credentials:"same-origin"});
+      const payload=await response.json().catch(()=>null);
+      if(!response.ok)throw Object.assign(new Error(payload?.error||"Unable to load this conversation."),{status:response.status});
+      const result=payload as Thread;
       if(activeKey.current!==requestKey||sequence.current!==request)return;
       const panel=scroller.current;
-      const nearBottom=!panel||panel.scrollHeight-panel.scrollTop-panel.clientHeight<100;
+      const contextChanged=activeTimeline.current!==requestKey;
+      const nearBottom=!!panel&&panel.scrollHeight-panel.scrollTop-panel.clientHeight<96;
       const last=value(result.rows.at(-1),"id");
       const newMessage=latest.current!==last;
-      latest.current=last;
-      setThread(result);setError("");setLoading(false);
-      if(!before&&!search&&!pinned&&!focusedMessage&&newMessage) {
-        if(nearBottom||showLoading)requestAnimationFrame(()=>{const node=scroller.current;if(node&&activeKey.current===requestKey)node.scrollTop=node.scrollHeight;});
-        else setUnseen(true);
+      const latestPage=!before&&!searchTerm&&!pinned&&!focusedMessage;
+      if(contextChanged){
+        plannedScroll.current={key:requestKey,position:positions.current.get(requestKey)??(latestPage?"latest":{top:0})};
+      }else if(panel){
+        plannedScroll.current={key:requestKey,position:latestPage&&nearBottom?"latest":scrollPosition(panel)};
+        if(latestPage&&newMessage&&!nearBottom)setUnseen(true);
       }
+      activeTimeline.current=requestKey;
+      latest.current=last;
+      if(!threadRoot&&latestPage)setConversationContext({id:target,rows:result.rows});
+      setTimeline({key:requestKey,data:result});setError("");setUnavailableKey("");setLoading(false);
       const readAt=value(result.members.find(member=>member.id===actor.id),"last_read_at");
       const through=result.rows.at(-1);
-      if(!data.realtimeEnabled&&!threadRoot&&!focusedMessage&&!search&&!pinned&&through&&value(through,"created_at")>readAt&&lastRead.current!==last&&document.visibilityState==="visible"){
+      if(!data.realtimeEnabled&&!threadRoot&&!focusedMessage&&!searchTerm&&!pinned&&through&&value(through,"created_at")>readAt&&lastRead.current!==last&&document.visibilityState==="visible"){
         lastRead.current=last;
         api("messages/read",{conversation:target,through:last}).then(refresh,()=>{if(lastRead.current===last)lastRead.current="";});
       }
     }catch(reason){
       if(activeKey.current!==requestKey||sequence.current!==request)return;
-      setThread(emptyThread);setError(reason instanceof Error?reason.message:"Unable to load this conversation.");setLoading(false);
-    }finally{if(sequence.current===request)busy.current=false;}
-  },[actor.id,before,data.realtimeEnabled,focusedMessage,key,pinned,refresh,search,target,threadRoot]);
+      if(reason&&typeof reason==="object"&&"status" in reason&&[401,403,404].includes(Number(reason.status))){
+        setTimeline({key:requestKey,data:emptyThread});
+        if(!focusedMessage&&!threadRoot)setConversationContext({id:target,rows:[]});
+        discardRevoked();
+      }
+      setUnavailableKey(requestKey);setError(reason instanceof Error?reason.message:"Unable to load this conversation.");setLoading(false);
+    }finally{if(sequence.current===request)busy.current="";}
+  },[actor.id,before,data.realtimeEnabled,discardRevoked,focusedMessage,key,pinned,refresh,searchTerm,target,threadRoot]);
 
+  useLayoutEffect(()=>{
+    const next=plannedScroll.current;
+    if(next?.key===timeline.key&&scroller.current){
+      restoreScroll(scroller.current,next.position);
+      plannedScroll.current=null;
+    }
+  },[timeline]);
+
+  const loadConversationContext=useCallback(async(force=false)=>{
+    if(!target||!threadRoot||!window.matchMedia("(min-width: 1240px)").matches)return;
+    if(!force&&parentRequest.current.id===target&&Date.now()-parentRequest.current.at<3500)return;
+    const request={id:target,at:Date.now(),sequence:parentRequest.current.sequence+1};
+    parentRequest.current=request;
+    try{
+      const response=await fetch(`/api/workspace/conversation/${encodeURIComponent(target)}`,{cache:"no-store",credentials:"same-origin"});
+      if(parentRequest.current!==request)return;
+      if(!response.ok){
+        if([401,403,404].includes(response.status))setConversationContext({id:target,rows:[]});
+        return;
+      }
+      const result=await response.json() as Thread;
+      if(parentRequest.current===request)setConversationContext({id:target,rows:result.rows});
+    }catch{/* Keep the current authorized view during a transient network failure. */}
+  },[target,threadRoot]);
+
+  useEffect(()=>{
+    if(!threadRoot)return;
+    const desktop=window.matchMedia("(min-width: 1240px)");
+    const resize=()=>void loadConversationContext(true);
+    resize();
+    desktop.addEventListener("change",resize);
+    return()=>desktop.removeEventListener("change",resize);
+  },[loadConversationContext,threadRoot]);
   const {connected,presence,typing,reportTyping,acknowledge,preferences:presencePrefs,setPresencePreferences}=useStaffMessageStream({
-    enabled:Boolean(data.realtimeEnabled),conversation:target,onThread:load,onList:refresh,
+    enabled:Boolean(data.realtimeEnabled),conversation:target,onThread:()=>{void load();void loadConversationContext();},onList:refresh,
   });
   const directPeer=current?.kind==="Direct"?members.find(member=>member.id!==actor.id):undefined;
   const peerActivity=directPeer?presence[String(directPeer.id)]:undefined;
+  const peerAvailability=presenceLabel(peerActivity,actor.timeZone);
   useEffect(()=>{
     const timer=setInterval(()=>{if(!connected&&document.visibilityState==="visible")refresh();},10000);
     const focus=()=>refresh();
@@ -336,30 +387,67 @@ export function Messages({data,actor,refresh}:{data:ChatData;actor:Viewer;refres
     return()=>{observer.disconnect();clearTimeout(timer);window.removeEventListener("focus",observe);document.removeEventListener("visibilitychange",observe);};
   },[acknowledgementKey,acknowledge,data.realtimeEnabled]);
 
+  const loadLatest=useRef(load);
+  loadLatest.current=load;
   useEffect(()=>{
-    setThread(emptyThread);setError("");setUnseen(false);latest.current="";
-    void load(true);
-    const timer=setInterval(()=>{if(!connected&&document.visibilityState==="visible")void load();},5000);
-    const focus=()=>void load();
+    setError("");setUnseen(false);setUnavailableKey("");latest.current="";
+    if(target)void loadLatest.current(true);
+    else setLoading(false);
+  },[key,target]);
+  useEffect(()=>{
+    if(!target)return;
+    const timer=setInterval(()=>{if(!connected&&document.visibilityState==="visible")void loadLatest.current();},5000);
+    const focus=()=>void loadLatest.current();
     window.addEventListener("focus",focus);
     return()=>{clearInterval(timer);window.removeEventListener("focus",focus);};
-  },[load,connected]);
-  useEffect(()=>{
-    if(target&&!current){setThread(emptyThread);setReply(null);setEditing(null);setForward(null);setBody("");setAttachment(null);}
-  },[target,current]);
+  },[connected,target]);
 
-  function select(id:string){
-    setTarget(id);setHistory([]);setSearch("");setPinned(false);setReply(null);setEditing(null);setForward(null);setBody("");setAttachment(null);
-    setDismissMention(false);setMobileThread(Boolean(id));setDialog("");setError("");
-    setAdvanced(false);setEmoji(false);setFormat(false);setAnnouncement(false);setPriority(false);setThreadRoot("");setFocusedMessage("");setFeedback("");setAttachmentPreview(null);setReport(null);draft.current=null;
+  useEffect(()=>{
+    const node=workspace.current;
+    const viewport=window.visualViewport;
+    if(!node||!viewport)return;
+    const resize=()=>node.style.setProperty("--chat-visible-height",`${viewport.height}px`);
+    resize();
+    viewport.addEventListener("resize",resize);
+    return()=>viewport.removeEventListener("resize",resize);
+  },[]);
+
+  function rememberPosition(){
+    if(scroller.current&&timeline.key===key)positions.current.set(key,scrollPosition(scroller.current));
+  }
+  function updateChatUrl(id:string,message="",root=""){
     const url=new URL(window.location.href);
-    if(id)url.searchParams.set("conversation",id);else url.searchParams.delete("conversation");
-    url.searchParams.delete("message");
+    for(const [name,value] of Object.entries({conversation:id,message,thread:root})){
+      if(value)url.searchParams.set(name,value);else url.searchParams.delete(name);
+    }
+    url.searchParams.delete("recipient");
+    url.searchParams.delete("discoverTeam");
     window.history.replaceState(null,"",url);
+  }
+  function select(id:string,message="",root=""){
+    rememberPosition();
+    reportTyping(false);
+    if(id!==target)parentRequest.current={id:"",at:0,sequence:parentRequest.current.sequence+1};
+    setTarget(id);setHistory([]);setSearch("");setSearchTerm("");setPinned(false);setEditing(null);setForward(null);
+    setDismissMention(false);setMobileThread(Boolean(id));setDialog("");setRecipient("");setError("");
+    setCaret(0);setAdvanced(false);setEmoji(false);setThreadRoot(root);setFocusedMessage(message);setFeedback("");setAttachmentPreview(null);setReport(null);
+    updateChatUrl(id,message,root);
+    if(id&&data.productivityEnabled&&Number(data.rows?.find(row=>row.id===id)?.unread)>0){
+      void clearStaffChatUnread(id).then(refresh,()=>{});
+    }
+    if(id&&window.matchMedia(mobileLayout).matches)requestAnimationFrame(()=>heading.current?.focus({preventScroll:true}));
+  }
+  function backToConversations(){
+    setMobileThread(false);
+    requestAnimationFrame(()=>{
+      const button=(target&&workspace.current?.querySelector<HTMLButtonElement>(`[data-chat-conversation="${CSS.escape(target)}"]`))||lastSelection.current;
+      if(button?.isConnected)button.focus({preventScroll:true});
+      else conversationSearch.current?.focus({preventScroll:true});
+    });
   }
   function startConversation(){
     if(!creationKinds.length)return;
-    setKind(creationKinds[0]);setDirectOpening(false);setDialog("new");
+    setRecipient("");setKind(creationKinds[0]);setDirectOpening(false);setDialog("new");
   }
   function insertMention(member:RecordRow){
     if(!escapedQuery)return;
@@ -368,7 +456,11 @@ export function Messages({data,actor,refresh}:{data:ChatData;actor:Viewer;refres
     const content=body.slice(0,start)+name+body.slice(caret);
     if(content.length>4000)return;
     const position=start+name.length;
-    setBody(content);setCaret(position);setDismissMention(true);
+    updateDraft(current=>({
+      body:content,
+      mentions:[...shiftChatMentions(current,content),{employee:String(member.id),text:name.trimEnd(),start}].slice(-20),
+    }));
+    setCaret(position);setDismissMention(true);
     requestAnimationFrame(()=>{editor.current?.focus();editor.current?.setSelectionRange(position,position);});
   }
   function insertAtCaret(prefix:string,suffix="",example="",formatted=false){
@@ -386,11 +478,15 @@ export function Messages({data,actor,refresh}:{data:ChatData;actor:Viewer;refres
   }
   function decorate(item:ChatDecoration){insertAtCaret(item.before,item.after,item.sample,true);}
   function showThread(id:string){
-    setThreadRoot(id);setFocusedMessage("");setHistory([]);setPinned(false);setSearch("");setReply(null);setEditing(null);setAnnouncement(false);setPriority(false);
+    rememberPosition();reportTyping(false);setThreadRoot(id);setFocusedMessage("");setHistory([]);setPinned(false);setSearch("");setSearchTerm("");
+    setEditing(null);setDialog("");setCaret(0);setDismissMention(false);setAdvanced(false);setEmoji(false);
+    updateChatUrl(target,"",id);
   }
-  function latestMessages(){
-    showThread("");
-    const url=new URL(window.location.href);url.searchParams.delete("message");window.history.replaceState(null,"",url);
+  function latestMessages(){showThread("");}
+  function openMessage(id:string){select(target,id);}
+  function editMessage(row:RecordRow){
+    setDialog("");setEditing(row);setEditBody(value(row,"body"));setEditFormat(row.format==="formatted");setDismissMention(true);
+    requestAnimationFrame(()=>editor.current?.focus());
   }
   async function copyMessage(row:RecordRow){
     if(!navigator.clipboard){setFeedback("Copy is unavailable in this browser.");return;}
@@ -404,30 +500,59 @@ export function Messages({data,actor,refresh}:{data:ChatData;actor:Viewer;refres
         event.preventDefault();
         setMentionIndex(index=>(index+(event.key==="ArrowDown"?1:suggestions.length-1))%suggestions.length);return;
       }
-      if(event.key==="Enter"||event.key==="Tab"){event.preventDefault();insertMention(suggestions[mentionIndex%suggestions.length]);return;}
+      if(event.key==="Enter"){event.preventDefault();insertMention(suggestions[mentionIndex%suggestions.length]);return;}
       if(event.key==="Escape"){event.preventDefault();setDismissMention(true);return;}
     }
-    if(event.key==="Enter"&&!event.shiftKey){event.preventDefault();editor.current?.form?.requestSubmit();}
+    if(event.key==="Enter"&&!event.shiftKey&&!window.matchMedia("(pointer: coarse)").matches){event.preventDefault();editor.current?.form?.requestSubmit();}
+  }
+  function messagePayload(){
+    const mentions=[...new Set(composition.mentions.map(mention=>mention.employee))];
+    return {conversation:target,body,reply:reply?.id??(threadRoot||undefined),id:editing?.id,mentions:editing?[]:mentions,
+      documents:editing?undefined:attachments.map(document=>document.id),
+      format:format?"formatted":"plain",thread:threadRoot||undefined,announcement:!editing&&announcement,priority:!editing&&priority,
+      groupMention:canManageMetadata&&!editing&&/(?:^|\s)@channel(?:$|[^\p{L}\p{N}_])/u.test(body)};
+  }
+  async function clearComposition(){
+    updateDraft({body:"",mentions:[],formatted:false,announcement:false,priority:false,reply:null,attachments:[]});
+    await flushDraft();
+  }
+  async function schedule(dueAt:string){
+    if(!current||editing||attachments.length||!body.trim()||sending||loading||unavailableKey===key||thread.chatPeerRestricted){
+      throw new Error("Write a text message before scheduling.");
+    }
+    const requestScope=composerKeyScope;
+    setSending(true);
+    try{
+      await scheduleStaffMessage(target,dueAt,messagePayload());
+      await clearComposition();
+      setQuickRevision(revision=>revision+1);
+      if(activeComposer.current===requestScope){setCaret(0);setFeedback("Message scheduled.");reportTyping(false);}
+    }finally{setSending(false);}
   }
   async function send(event:FormEvent<HTMLFormElement>){
     event.preventDefault();
-    if(sending||(!body.trim()&&(editing||!attachment))||!current||thread.chatPeerRestricted)return;
-    const requestTarget=target,content=body;
+    if(sending||uploading||(!body.trim()&&(editing||!attachments.length))||!current||unavailableKey===key||thread.chatPeerRestricted)return;
+    const requestScope=composerKeyScope;
     setSending(true);setError("");
     try{
-      const mentions=members.filter(member=>member.id!==actor.id&&content.includes(`@${member.name}`)).map(member=>member.id);
-      const patch={conversation:requestTarget,body:content,reply:reply?.id??(threadRoot||undefined),id:editing?.id,mentions:editing?[]:mentions,
-        document:editing?undefined:attachment?.id,format:format?"formatted":"plain",thread:threadRoot||undefined,announcement,priority,
-        groupMention:canManageMetadata&&!editing&&/(?:^|\s)@channel(?:$|[^\p{L}\p{N}_])/u.test(content)};
+      const patch=messagePayload();
       const signature=JSON.stringify(patch);
-      if(draft.current?.signature!==signature)draft.current={signature,id:crypto.randomUUID()};
-      await api(editing?"messages/edit":"messages/send",{...patch,requestId:draft.current.id});
-      if(activeTarget.current!==requestTarget)return;
-      setBody("");setCaret(0);setReply(null);setEditing(null);setAttachment(null);setDismissMention(false);setAnnouncement(false);setPriority(false);setFormat(false);setAdvanced(false);setEmoji(false);draft.current=null;reportTyping(false);
-      if(inHistory){setHistory([]);setSearch("");setPinned(false);}else await load();
+      let request=sendRequests.current.get(requestScope);
+      if(request?.signature!==signature){
+        request={signature,id:crypto.randomUUID()};
+        sendRequests.current.set(requestScope,request);
+      }
+      await api(editing?"messages/edit":"messages/send",{...patch,requestId:request.id});
+      sendRequests.current.delete(requestScope);
+      if(!editing)await clearComposition();
+      if(activeComposer.current!==requestScope){refresh();return;}
+      setCaret(0);setEditing(null);setDismissMention(false);setAdvanced(false);setEmoji(false);reportTyping(false);
+      if(inHistory){setHistory([]);setSearch("");setSearchTerm("");setPinned(false);}else await load();
       refresh();
       requestAnimationFrame(()=>editor.current?.focus());
-    }catch(reason){setError(reason instanceof Error?reason.message:"Unable to send your message.");}
+    }catch(reason){
+      if(activeComposer.current===requestScope)setError(reason instanceof Error?reason.message:"Unable to send your message.");
+    }
     finally{setSending(false);}
   }
   const scope:Field[]=kind==="Department"?[{name:"department",label:"Department",options:options(data.departments??[]),required:true}]
@@ -435,26 +560,28 @@ export function Messages({data,actor,refresh}:{data:ChatData;actor:Viewer;refres
     :kind==="Country"?[{name:"country",label:"Country",options:countries.map(country=>[country.code,country.name]),required:true}]
     :kind==="Temporary"?[field("closesAt","Close conversation at","datetime-local")]:[];
 
-  return <section className={`chat-workspace ${mobileThread?"show-thread":""}`} aria-label="Messaging">
+  return <section ref={workspace} className={`chat-workspace ${layout.workspace} ${threadRoot&&current?layout.threadWorkspace:""} ${mobileThread?"show-thread":""}`} aria-label="Messaging">
     <aside className="chat-sidebar">
       <div className="chat-sidebar-title"><div><h2>Messages</h2><span>{(data.rows??[]).filter(row=>!row.archived).length} conversations</span></div>
         {canStart&&<button className="chat-new btn btn-small" type="button" onClick={startConversation}><Icon name="plus" size={17}/> New message</button>}
       </div>
       <label className="chat-find"><Icon name="search" size={17}/><span className="sr-only">Find a conversation</span>
-        <input value={query} onChange={event=>setQuery(event.target.value)} placeholder="Find a conversation" maxLength={100}/></label>
+        <input ref={conversationSearch} type="search" value={query} onChange={event=>setQuery(event.target.value)} placeholder="Find a conversation" maxLength={100}/></label>
       <div className="chat-tabs" aria-label="Conversation filter">
         <button type="button" aria-pressed={!archived} onClick={()=>setArchived(false)}>Inbox</button>
         <button type="button" aria-pressed={archived} onClick={()=>setArchived(true)}>Archived</button>
       </div>
       {extras&&<><div className={tools.toolbar} aria-label="Conversation categories">
-        {[['all','All'],['chats','Chats'],['channels','Channels'],['favorites','Favorites']].map(([value,label])=><button type="button" key={value} className={tools.smallButton}
+        {[['all','All'],['chats','Chats'],['channels','Channels'],['favorites','Favorites'],...(data.chatCalling?[['meetings','Meeting chats']]:[])].map(([value,label])=><button type="button" key={value} className={tools.smallButton}
           aria-pressed={channelTab===value} onClick={()=>{setChannelTab(value);setTeamFilter("");}}>{label}</button>)}
-        {staffFeatureAllowed(actor,"channels")&&<button className={tools.smallButton} type="button" onClick={()=>setDialog("discover")}>Discover</button>}
+        {staffFeatureAllowed(actor,"channels")&&<button className={tools.smallButton} type="button" onClick={()=>setDialog("discover")}>Discover channels</button>}
+        {data.staffTeamLifecycleEnabled&&staffFeatureAllowed(actor,"teams")&&<button className={tools.smallButton} type="button" onClick={()=>{setDiscoverTeam("");setDialog("discover-teams");}}>Discover teams</button>}
+        {data.productivityEnabled&&<StaffChatQuickViews openConversation={select} revision={quickRevision}/>}
       </div>{teams.length>0&&channelTab==="channels"&&staffFeatureAllowed(actor,"teams")&&<label className="chat-dialog-field">Team<select value={teamFilter}
         onChange={event=>setTeamFilter(event.target.value)}><option value="">All teams</option>{teams.map(team=><option key={String(team.id)} value={String(team.id)}>{team.name}</option>)}</select></label>}</>}
       {removedGroups.length>0&&<button type="button" className="text-link" onClick={()=>setDialog("removed-groups")}>Removed groups</button>}
       <nav className="chat-conversations" aria-label="Conversations">
-        {channels.map(row=><button type="button" className={`chat-channel ${target===row.id?"selected":""}`} key={value(row,"id")} aria-current={target===row.id?"true":undefined} onClick={()=>select(value(row,"id"))}>
+        {channels.map(row=><button type="button" className={`chat-channel ${target===row.id?"selected":""}`} key={value(row,"id")} aria-current={target===row.id?"true":undefined} data-chat-conversation={row.id} onClick={event=>{lastSelection.current=event.currentTarget;select(value(row,"id"));}}>
           <span className={`chat-avatar ${row.kind==="Direct"?"person":"group"}`}>{row.kind==="Direct"?<ChatProfilePhoto conversation={String(row.id)} employee={photos.get(row.id)??""}>{initials(value(row,"title"))}</ChatProfilePhoto>:<ChatAvatar
             title={value(row,"title")} appearance={String(metadata.get(row.id)?.avatar??"")} fallback={row.kind==="Private"?"lock":row.kind==="External"?"globe":"hash"}/>}</span>
           <span className="chat-channel-copy"><strong>{row.title}</strong><small>{row.preview||metadata.get(row.id)?.team||groupName(row.kind)}</small>
@@ -474,42 +601,60 @@ export function Messages({data,actor,refresh}:{data:ChatData;actor:Viewer;refres
         {isAdmin&&<button type="button" onClick={()=>setDialog("requests")}><Icon name="users" size={17}/>Group requests{pending.length>0&&<b>{pending.length}</b>}</button>}
         {extras&&actor.role==="super_admin"&&<button type="button" onClick={()=>setDialog("reports")}><Icon name="shield" size={17}/>Message reports{Boolean(data.chatPendingReports)&&<b>{data.chatPendingReports}</b>}</button>}
       </div>}
-      {data.realtimeEnabled&&presencePrefs&&<button type="button" className={tools.smallButton} onClick={()=>setDialog("presence")}>Presence privacy</button>}
+      {data.realtimeEnabled&&presencePrefs&&<button type="button" className={tools.smallButton} onClick={()=>setDialog("presence")}>{presencePrefs.statusEnabled?"Status and privacy":"Presence privacy"}</button>}
     </aside>
+    {threadRoot&&current&&<aside className={layout.conversationContext} aria-label="Conversation alongside the thread">
+      <div className={layout.contextHeading}><div><h3>{current.title}</h3><p>Conversation</p></div><button type="button" className="icon-button" aria-label="Close thread" onClick={latestMessages}><Icon name="close" size={17}/></button></div>
+      <div className={layout.contextTimeline} tabIndex={0} aria-label="Recent messages">
+        {conversationContext.id===target&&conversationContext.rows.length>0?
+          conversationContext.rows.slice(-50).reverse().map(row=><article key={String(row.id)} className={String(row.id)===threadRoot?layout.contextSelected:undefined}>
+            <strong>{row.name}</strong><time>{dateText(row.created_at,true,actor.timeZone)}</time>
+            {row.deleted_at?<p>This message was removed.</p>:row.body?<ChatRichBody text={String(row.body)} format={row.format}/>:<p>Shared a file</p>}
+            {!row.deleted_at&&String(row.id)!==threadRoot&&<button type="button" className="text-link" onClick={()=>showThread(String(row.thread_root_id||row.id))}>Open thread</button>}
+          </article>):<p role="status">Conversation context appears here when available.</p>}
+      </div>
+    </aside>}
     <div className="chat-main">
       {!current?<div className="chat-welcome"><span className="chat-welcome-icon"><Icon name="message" size={40}/></span>
         <h2>A space to keep work moving.</h2><p>Open a conversation with your team. Messages and shared discussions stay within your permitted workspace.</p>
         {canStart&&<button className="btn btn-blue" type="button" onClick={startConversation}><Icon name="plus" size={18}/>Start a conversation</button>}
-        <button className="chat-mobile-back" type="button" onClick={()=>setMobileThread(false)}>View conversations</button>
+        <button className="chat-mobile-back" type="button" onClick={backToConversations}>View conversations</button>
       </div>:<>
         <header className="chat-header">
-          <button className="icon-button chat-mobile-back" type="button" aria-label="Back to conversations" onClick={()=>setMobileThread(false)}><Icon name="left"/></button>
+          <button className="icon-button chat-mobile-back" type="button" aria-label="Back to conversations" onClick={backToConversations}><Icon name="left"/></button>
           <span className="chat-avatar group">{current.kind==="Direct"?<ChatProfilePhoto conversation={target} employee={photos.get(current.id)??""}>
             <Icon name="user" size={22}/></ChatProfilePhoto>:<Icon name={current.kind==="Private"?"lock":"hash"} size={22}/>}</span>
-          <div className="chat-heading-copy"><h2>{current.title}</h2><button type="button" onClick={()=>setDialog("members")}>{groupName(current.kind)} · {members.length} participants</button>
-          {peerActivity&&<span className={tools.channelMarker}>{peerActivity.online===true?"Online":peerActivity.lastSeen?"Last seen "+dateText(peerActivity.lastSeen,true,actor.timeZone):peerActivity.online===false?"Offline":""}</span>}</div>
-          <button className="icon-button" type="button" aria-label="Conversation participants" onClick={()=>setDialog("members")}><Icon name="users"/></button>
-          {extras&&<button type="button" className="icon-button" onClick={()=>setDialog("chat-settings")} aria-label="Conversation settings"><Icon name="settings"/></button>}
-          <Quick path="messages/archive" data={{conversation:target,archived:current.archived?"0":"1"}} refresh={refresh}>{current.archived?"Restore":"Archive"}</Quick>
+          <div className="chat-heading-copy"><h2 ref={heading} tabIndex={-1}>{current.title}</h2><button type="button" aria-label={`View ${members.length} participants`} onClick={()=>setDialog("members")}>{groupName(current.kind)} · {members.length} participants</button>
+          {peerAvailability&&<span className={tools.channelMarker}>{peerAvailability}</span>}
+          {!!peerActivity?.statusText&&<span className={layout.statusMessage} title={peerActivity.statusText}>{peerActivity.statusText}</span>}</div>
+          <div className="chat-header-actions">
+            {current.kind==="Meeting"&&current.meeting_id&&<a className="btn btn-outline btn-small" href={`/staff/calls?meeting=${encodeURIComponent(value(current,"meeting_id"))}`}><Icon name="video" size={16}/>Open meeting</a>}
+            {data.chatCalling&&actor.role!=="guest"&&current.kind!=="Meeting"&&current.kind!=="External"&&<ChatCallButtons conversation={target} {...data.chatCalling}/>}
+            {data.messageDocumentsEnabled&&current.kind!=="External"&&<button className="btn btn-outline btn-small" type="button" onClick={()=>setDialog("shared")}><Icon name="file" size={16}/>Shared</button>}
+            {extras&&<button className="icon-button" type="button" onClick={()=>setDialog("chat-settings")} aria-label="Conversation settings"><Icon name="settings"/></button>}
+            {!extras&&<Quick path="messages/archive" data={{conversation:target,archived:current.archived?"0":"1"}} refresh={refresh}>{current.archived?"Restore":"Archive"}</Quick>}
+          </div>
         </header>
         {currentMeta?.description&&<p className={tools.helper}>{currentMeta.description}</p>}
         {(threadRoot||focusedMessage)&&<div className={tools.toolbar}><button type="button" className={tools.smallButton} onClick={latestMessages}>Back to conversation</button>
           <span className={tools.helper}>{threadRoot?"Thread replies":"Selected message"}</span></div>}
         <div className="chat-toolbar"><label className="chat-find"><Icon name="search" size={17}/><span className="sr-only">Search messages</span>
-          <input value={search} onChange={event=>{setSearch(event.target.value);setHistory([]);}} maxLength={100} placeholder="Search in this conversation"/></label>
-          <button type="button" aria-pressed={pinned} className={`chat-pin-filter ${pinned?"active":""}`} onClick={()=>{setPinned(!pinned);setHistory([]);}}><Icon name="pin" size={17}/>Pinned</button>
+          <input type="search" value={search} onChange={event=>{rememberPosition();setSearch(event.target.value);setHistory([]);}} maxLength={100} placeholder="Search in this conversation"/></label>
+          <button type="button" aria-pressed={pinned} className={`chat-pin-filter ${pinned?"active":""}`} onClick={()=>{rememberPosition();setPinned(!pinned);setHistory([]);}}><Icon name="pin" size={17}/>Pinned</button>
         </div>
         <div className="chat-page-nav">
-          <button className="text-link" type="button" disabled={!thread.next||loading} onClick={()=>{if(thread.next)setHistory(previous=>[...previous,thread.next!]);}}><Icon name="previous" size={15}/>Earlier</button>
+          <button className="text-link" type="button" disabled={!thread.next||loading} onClick={()=>{rememberPosition();if(thread.next)setHistory(previous=>[...previous,thread.next!]);}}><Icon name="previous" size={15}/>Earlier</button>
           <span>{loading?"Loading messages…":search?"Search results":pinned?"Pinned messages":before?"Earlier messages":"Latest messages"}</span>
-          <button className="text-link" type="button" disabled={!before||loading} onClick={()=>setHistory(previous=>previous.slice(0,-1))}>Newer<Icon name="next" size={15}/></button>
-          {before&&<button className="text-link" type="button" onClick={()=>setHistory([])}>Latest</button>}
+          <button className="text-link" type="button" disabled={!before||loading} onClick={()=>{rememberPosition();setHistory(previous=>previous.slice(0,-1));}}>Newer<Icon name="next" size={15}/></button>
+          {before&&<button className="text-link" type="button" onClick={()=>{positions.current.delete(JSON.stringify([target,searchTerm,"",pinned,threadRoot,focusedMessage]));setHistory([]);}}>Latest</button>}
         </div>
-        <div className="chat-timeline" ref={scroller} aria-label="Messages" aria-live="polite" aria-busy={loading} onScroll={()=>{const node=scroller.current;if(node&&node.scrollHeight-node.scrollTop-node.clientHeight<80)setUnseen(false);}}>
+        <div className="chat-timeline" ref={scroller} role="log" tabIndex={0} aria-label="Messages" aria-live="polite" aria-busy={loading} onScroll={()=>{const node=scroller.current;if(node&&node.scrollHeight-node.scrollTop-node.clientHeight<80)setUnseen(false);}}>
           {!loading&&!thread.rows.length&&<Empty icon="message" title={error?"Conversation unavailable":search?"No messages match your search":pinned?"No pinned messages":"Say hello to your team"} body={error?"Refresh the conversation to check your access.":search?"Try a different word.":pinned?"Pin a message to keep it easy to find.":"Send the first message below."}/>}
           {thread.rows.map((row,index)=>{
             const own=row.sender_id===actor.id,removed=!!row.deleted_at;
-            const readers=members.filter(member=>member.id!==actor.id&&value(member,"last_read_at")>=value(row,"created_at"));
+            const readers=thread.receipts?.[String(row.id)]?.readBy??(data.realtimeEnabled?[]:members.filter(member=>member.id!==actor.id&&value(member,"last_read_at")>=value(row,"created_at")).map(member=>String(member.name)));
+            const delivered=thread.receipts?.[String(row.id)]?.deliveredBy??[];
+            const sharedFiles=thread.attachments?.[String(row.id)]??(row.attachment_id?[{id:String(row.attachment_id),name:String(row.attachment_name??"Document")}]:[]);
             const day=value(row,"created_at").slice(0,10);
             const separator=index===0||day!==value(thread.rows[index-1],"created_at").slice(0,10);
             return <div key={value(row,"id")}>
@@ -519,33 +664,27 @@ export function Messages({data,actor,refresh}:{data:ChatData;actor:Viewer;refres
                   {initials(value(row,"name"))}</ChatProfilePhoto></span>}
                 <div className="chat-post-content"><div className="chat-post-heading"><strong>{own?"You":row.name}</strong><time title={dateText(row.created_at,true,actor.timeZone)}>{new Intl.DateTimeFormat("en",{hour:"numeric",minute:"2-digit",timeZone:actor.timeZone}).format(new Date(String(row.created_at)))}</time>
                   {!!row.edited_at&&<small>edited</small>}{!!row.forwarded&&<small>forwarded</small>}{!!row.pinned&&<span className="chat-pinned-tag"><Icon name="pin" size={12}/>Pinned</span>}
-                  {!!row.announcement&&<span className={`${tools.announcement} ${row.priority?tools.important:""}`}>{row.priority?"Important announcement":"Announcement"}</span>}
+                  {(!!row.announcement||!!row.priority)&&<span className={`${tools.announcement} ${row.priority?tools.important:""}`}>{row.announcement?(row.priority?"Important announcement":"Announcement"):"Important"}</span>}
                 </div>
                 <div className={`chat-bubble ${removed?"removed":""}`}>
-                  {row.reply_name&&!removed&&<blockquote><strong>{row.reply_name}</strong><p>{String(row.reply_body).slice(0,160)}</p></blockquote>}
-                  {removed?<p>This message was removed.</p>:row.body&&<ChatRichBody text={String(row.body)} format={row.format}/>}
-                  {!removed&&row.attachment_id&&<button type="button" className="chat-file-card" onClick={()=>setAttachmentPreview(row)}>
-                    <Icon name="file" size={20}/><span><strong>{row.attachment_name}</strong><small>Secure preview</small></span>
-                  </button>}
+                  {row.reply_name&&!removed&&<blockquote>{row.visible_reply_id
+                    ?<button type="button" className="chat-reply-jump" onClick={()=>openMessage(String(row.visible_reply_id))} aria-label={`View original message from ${row.reply_name}`}><strong>{row.reply_name}</strong><span>{String(row.reply_body).slice(0,160)}</span></button>
+                    :<><strong>{row.reply_name}</strong><p>{String(row.reply_body).slice(0,160)}</p></>}</blockquote>}
+                  {removed?<p>This message was removed.</p>:row.body&&<><ChatRichBody text={String(row.body)} format={row.format}/><ChatLinkPreview body={String(row.body)}/></>}
+                  {!removed&&sharedFiles.map(document=>document.mime===chatVoiceMime?<ChatVoicePlayback key={document.id} document={document}/>:
+                    <button key={document.id} type="button" className="chat-file-card" onClick={()=>setAttachmentPreview(document)}>
+                      <Icon name="file" size={20}/><span><strong>{document.name}</strong><small>Secure preview</small></span>
+                    </button>)}
                   {!removed&&!!row.attachment_unavailable&&<span className="chat-file-unavailable">Document unavailable</span>}
                 </div>
                 {!removed&&<div className="chat-post-footer">
                   {String(row.reactions??"").trim()&&<div className="chat-reaction-counts">{messageReactions.filter(emoji=>String(row.reactions).includes(emoji)).map(emoji=><Quick key={emoji} path="messages/reaction" data={{conversation:target,id:row.id,emoji}} refresh={()=>void load()}>{emoji} {String(row.reactions).split(" ").filter(item=>item===emoji).length}</Quick>)}</div>}
-                  <details className="chat-message-actions"><summary aria-label="Message actions"><Icon name="more" size={18}/></summary><div>
-                    <button type="button" onClick={()=>{setReply(row);setEditing(null);editor.current?.focus();}}>Reply</button>
-                    {extras&&<button type="button" onClick={()=>showThread(String(row.thread_root_id||row.id))}>Open thread</button>}
-                    {!!row.body&&<button type="button" onClick={()=>void copyMessage(row)}>Copy message</button>}
-                    {extras&&!own&&<button type="button" onClick={()=>setReport(row)}>Report message</button>}
-                    {data.canForwardMessages&&current.kind!=="External"&&destinations.length>0&&<button type="button" onClick={()=>setForward(row)}>Forward</button>}
-                    {canPin&&<Quick path="messages/pin" data={{conversation:target,id:row.id,pinned:row.pinned?"0":"1"}} refresh={()=>void load()}>{row.pinned?"Unpin":"Pin"}</Quick>}
-                    {own&&data.messageChanges!=="Locked"&&<button type="button" onClick={()=>{setEditing(row);setReply(null);setAttachment(null);setBody(value(row,"body"));setFormat(row.format==="formatted");setAnnouncement(false);setPriority(false);setDismissMention(true);editor.current?.focus();}}>Edit</button>}
-                    {(own||actor.role==="super_admin"&&data.messageChanges==="Sender or Super Admin")&&data.messageChanges!=="Locked"&&<button className="chat-remove" type="button" onClick={()=>setDialog(`remove:${row.id}`)}>Remove</button>}
-                    <div className="chat-reaction-picker" aria-label="React to message">{messageReactions.map(emoji=><Quick key={emoji} path="messages/reaction" data={{conversation:target,id:row.id,emoji}} refresh={()=>void load()}>{emoji}</Quick>)}</div>
-                  </div></details>
+                  <button className="chat-action-trigger" type="button" aria-label="Message actions" aria-haspopup="dialog" onClick={()=>setDialog(`actions:${row.id}`)}><Icon name="more" size={19}/></button>
                   {extras&&!threadRoot&&Number(row.thread_count)>0&&<button className={tools.threadFlag} type="button" onClick={()=>showThread(String(row.id))}>{row.thread_count} {Number(row.thread_count)===1?"reply":"replies"}</button>}
-                  {own&&<span className="chat-read-status" title={data.realtimeEnabled?(thread.receipts?.[String(row.id)]?.readBy??[]).map(id=>members.find(member=>member.id===id)?.name??"").filter(Boolean).join(", "):readers.map(member=>member.name).join(", ")}>
-                    <Icon name="tick" size={13}/>{data.realtimeEnabled?(thread.receipts?.[String(row.id)]?.read?`Read by ${thread.receipts[String(row.id)].read}`:
-                      thread.receipts?.[String(row.id)]?.delivered?"Delivered":"Sent"):readers.length?`Read by ${readers.length}`:"Sent"}</span>}
+                  {own&&(readers.length||delivered.length?<button type="button" className="chat-read-status" title={readers.length?readers.join(", "):delivered.join(", ")}
+                    aria-label={readers.length?`Read by ${readers.length}. View receipt details`:`Delivered to ${delivered.length}. View receipt details`} onClick={()=>setDialog(`receipt:${row.id}`)}>
+                    <Icon name="tick" size={13}/>{readers.length?`Read by ${readers.length}`:members.length>2?`Delivered to ${delivered.length}`:"Delivered"}
+                  </button>:<span className="chat-read-status"><Icon name="tick" size={13}/>Sent</span>)}
                 </div>}
                 </div>
               </article>
@@ -555,41 +694,98 @@ export function Messages({data,actor,refresh}:{data:ChatData;actor:Viewer;refres
         {unseen&&!inHistory&&<button type="button" className="chat-new-messages" onClick={()=>{const node=scroller.current;if(node)node.scrollTop=node.scrollHeight;setUnseen(false);}}>New messages<Icon name="down" size={15}/></button>}
         {error&&<div className="chat-error" role="alert"><Icon name="alert" size={17}/>{error}<button type="button" onClick={()=>void load(true)}>Retry</button></div>}
         {!!feedback&&<p className={tools.feedback} role="status">{feedback}</p>}
+        {!!fileError&&<p className="chat-error" role="alert">{fileError}</p>}
         {typing.some(id=>id!==actor.id)&&<p className={tools.typing} role="status">{typing.filter(id=>id!==actor.id).map(id=>members.find(member=>member.id===id)?.name??"A member").join(", ")} {typing.filter(id=>id!==actor.id).length===1?"is":"are"} typing…</p>}
         {thread.chatPeerRestricted&&<p className={tools.feedback}>You have restricted this direct conversation. Change the restriction in Conversation settings to send messages.</p>}
-        <form className="chat-compose" method="post" onSubmit={send}>
-          {(reply||editing)&&<div className="chat-compose-context"><Icon name={editing?"file":"message"} size={17}/><div><strong>{editing?"Edit your message":`Replying to ${reply?.name}`}</strong>{reply&&<span>{String(reply.body).slice(0,110)}</span>}</div>
-            <button type="button" className="icon-button" aria-label="Cancel reply or editing" onClick={()=>{setReply(null);setEditing(null);setBody("");}}><Icon name="close" size={17}/></button></div>}
-          {attachment&&!editing&&<div className="chat-compose-context">
-            <Icon name="file" size={18}/><div><strong>{attachment.name}</strong><span>Private document</span></div>
-            <button type="button" className="icon-button" aria-label="Remove attached document" onClick={()=>setAttachment(null)}><Icon name="close" size={17}/></button>
+        <form className="chat-compose" method="post" onSubmit={send} onDragOver={event=>{
+          if(canAttach&&event.dataTransfer.types.includes("Files")){event.preventDefault();event.dataTransfer.dropEffect="copy";}
+        }} onDrop={event=>{
+          if(canAttach&&event.dataTransfer.files.length){event.preventDefault();void uploadFiles(Array.from(event.dataTransfer.files));}
+        }}>
+          {(reply||editing)&&<div className="chat-compose-context"><Icon name={editing?"file":"message"} size={17}/><div><strong>{editing?"Edit your message":`Replying to ${reply?.name}`}</strong>{!editing&&reply&&<span>{String(reply.body).slice(0,110)}</span>}</div>
+            <button type="button" className="icon-button" aria-label={editing?"Cancel editing":"Cancel reply"} onClick={()=>{if(editing)setEditing(null);else updateDraft({reply:null});}}><Icon name="close" size={17}/></button></div>}
+          {!editing&&attachments.length>0&&<div className="chat-compose-attachments" aria-label="Attached files">
+            {attachments.map(document=><div key={document.id} className="chat-compose-context">
+              <Icon name="file" size={18}/><div><strong>{document.name}</strong></div>
+              <button type="button" className="icon-button" aria-label={`Remove ${document.name}`} onClick={()=>updateDraft(current=>({attachments:current.attachments.filter(file=>file.id!==document.id)}))}><Icon name="close" size={17}/></button>
+            </div>)}
           </div>}
           <div className="chat-compose-box">
             {extras&&<ChatTools advanced={advanced} emoji={emoji} changeAdvanced={()=>setAdvanced(!advanced)} changeEmoji={()=>setEmoji(!emoji)}
-              format={decorate} insert={text=>insertAtCaret("","",text)} canAnnounce={canAnnounce&&!editing&&!reply} announcement={announcement} setAnnouncement={value=>{setAnnouncement(value);if(!value)setPriority(false);}}
-              priority={priority} setPriority={setPriority} disabled={sending||thread.chatPeerRestricted===true}/>}
+              format={decorate} insert={text=>insertAtCaret("","",text)} canAnnounce={canAnnounce&&!editing&&!reply} canPrioritize={Boolean(data.productivityEnabled)&&!editing}
+              announcement={!editing&&announcement} setAnnouncement={enabled=>updateDraft({announcement:enabled,priority:(enabled||data.productivityEnabled)&&priority})}
+              priority={!editing&&priority} setPriority={enabled=>updateDraft({priority:enabled})} disabled={sending||thread.chatPeerRestricted===true}/>}
+            {data.staffTeamLifecycleEnabled&&data.productivityEnabled&&canManageMetadata&&!editing&&<NamedMentionPicker key={composerKeyScope}
+              conversation={target} insert={token=>insertAtCaret(token+" ")}/>}
             {canManageMetadata&&!editing&&<button type="button" className={tools.smallButton} disabled={sending} onClick={()=>insertAtCaret("","","@channel ")}>@channel</button>}
             {suggestions.length>0&&<div className="chat-mention-menu" role="listbox" id="mention-options" aria-label="Mention a participant">{suggestions.map((member,index)=><button type="button" role="option" id={`mention-option-${index}`} key={value(member,"id")} aria-selected={index===mentionIndex%suggestions.length} onMouseDown={event=>event.preventDefault()} onClick={()=>insertMention(member)}><span className="chat-avatar person">{initials(value(member,"name"))}</span><span>{member.name}</span></button>)}</div>}
             <label className="sr-only" htmlFor="message-composer">Message</label>
             <textarea id="message-composer" ref={editor} rows={2} value={body} maxLength={4000} placeholder={`Message ${current.title}…`}
-              aria-controls={suggestions.length?"mention-options":undefined} aria-activedescendant={suggestions.length?`mention-option-${mentionIndex%suggestions.length}`:undefined}
+              aria-autocomplete="list" aria-controls={suggestions.length?"mention-options":undefined} aria-activedescendant={suggestions.length?`mention-option-${mentionIndex%suggestions.length}`:undefined}
               onChange={event=>{setBody(event.target.value);setCaret(event.target.selectionStart);setDismissMention(false);setMentionIndex(0);reportTyping(Boolean(event.target.value.trim()));}}
+              onPaste={event=>{if(canAttach&&event.clipboardData.files.length){event.preventDefault();void uploadFiles(Array.from(event.clipboardData.files));}}}
               onSelect={event=>setCaret(event.currentTarget.selectionStart)} onKeyDown={composerKey} onBlur={()=>reportTyping(false)} disabled={sending||thread.chatPeerRestricted===true}/>
             <div className="chat-compose-bottom"><div className="chat-compose-tools">
-              {data.messageDocumentsEnabled&&current.kind!=="External"&&!editing&&<button type="button" className="chat-attach" onClick={()=>setDialog("attach")} disabled={sending}>
-                <Icon name="file" size={17}/> Attach document
-              </button>}<span><kbd>@</kbd> Mention · <kbd>Shift ↵</kbd> New line</span></div><button className="btn btn-blue" type="submit" disabled={sending||(!body.trim()&&(!!editing||!attachment))||loading||thread.chatPeerRestricted===true}><span>{sending?"Sending…":editing?"Save":announcement?"Publish":"Send"}</span><Icon name="send" size={17}/></button></div>
+              {data.messageDocumentsEnabled&&current.kind!=="External"&&!editing&&<button type="button" className="chat-attach" onClick={()=>setDialog("attach")} disabled={!canAttach||uploading||attachments.length>=chatAttachmentLimit}>
+                <Icon name="file" size={17}/> {uploading?"Uploading…":"Attach files"}
+              </button>}
+              {data.messageDocumentsEnabled&&current.kind!=="External"&&!editing&&<ChatVoiceRecorder key={composerKeyScope}
+                disabled={!canAttach||uploading||attachments.length>=chatAttachmentLimit} onRecord={file=>void uploadFiles([file])}/>}
+              {draftStatus==="error"||draftStatus==="conflict"?<button className="text-link" type="button" onClick={retryDraft}>{draftStatus==="conflict"?"Keep this draft":"Retry draft sync"}</button>
+                :!editing&&body.trim()&&draftStatus==="saved"?<span role="status">Draft saved</span>:<span className="chat-keyboard-hint"><kbd>@</kbd> Mention · <kbd>Shift ↵</kbd> New line</span>}
+              </div><div className="chat-compose-actions">
+              {data.productivityEnabled&&!editing&&current.kind!=="External"&&<StaffChatScheduleButton disabled={sending||uploading||!body.trim()||attachments.length>0||loading||unavailableKey===key||thread.chatPeerRestricted===true} onSchedule={schedule}/>}
+              <button className="btn btn-blue" type="submit" disabled={sending||uploading||(!body.trim()&&(!!editing||!attachments.length))||loading||unavailableKey===key||thread.chatPeerRestricted===true}><span>{sending?"Sending…":editing?"Save":announcement?"Publish":"Send"}</span><Icon name="send" size={17}/></button></div></div>
           </div>
         </form>
       </>}
     </div>
 
-    {dialog==="attach"&&current&&<DocumentPicker conversation={target} onClose={()=>setDialog("")} onSelect={document=>{setAttachment(document);setDialog("");editor.current?.focus();}}/>}
-    {attachmentPreview&&current&&<ChatDialog title={String(attachmentPreview.attachment_name??"Document preview")} onClose={()=>setAttachmentPreview(null)}>
-      <ChatAttachmentPreview target={String(attachmentPreview.attachment_id)} title={String(attachmentPreview.attachment_name??"Document")}/>
+    {dialog==="attach"&&canAttach&&<ChatDialog title="Attach files" onClose={()=>setDialog("")}>
+      <ChatDocumentPicker conversation={target} remaining={chatAttachmentLimit-attachments.length} onAdd={addFiles} onClose={()=>setDialog("")}/>
+    </ChatDialog>}
+    {dialog==="discover-teams"&&data.staffTeamLifecycleEnabled&&<ChatDialog title="Discover teams" onClose={()=>setDialog("")}>
+      <StaffTeamDiscovery refresh={refresh} initialTeamId={discoverTeam||undefined} canJoin={data.staffTeamMembershipAllowed} superAdmin={actor.role==="super_admin"} onTeam={team=>{select("");setArchived(false);setChannelTab("channels");setTeamFilter(team);}}/>
+    </ChatDialog>}
+    {dialog==="shared"&&current&&<ChatDialog title="Shared files and links" onClose={()=>setDialog("")}>
+      <ChatSharedContent conversation={target} onMessage={openMessage} onAttachment={document=>{setDialog("");setAttachmentPreview(document);}}/>
+    </ChatDialog>}
+    {attachmentPreview&&current&&<ChatDialog title={attachmentPreview.name} onClose={()=>setAttachmentPreview(null)}>
+      <ChatAttachmentPreview target={attachmentPreview.id} title={attachmentPreview.name}/>
+    </ChatDialog>}
+    {actionMessage&&<ChatDialog title="Message actions" onClose={()=>setDialog("")}>
+      <div className="chat-action-list">
+        <button type="button" onClick={()=>{setDialog("");setEditing(null);updateDraft({reply:actionMessage});requestAnimationFrame(()=>editor.current?.focus());}}>Reply</button>
+        {extras&&<button type="button" onClick={()=>showThread(String(actionMessage.thread_root_id||actionMessage.id))}>Open thread</button>}
+        {!!actionMessage.body&&<button type="button" onClick={()=>{setDialog("");void copyMessage(actionMessage);}}>Copy message</button>}
+        {!!actionMessage.body&&messageLanguageToolsAvailable()&&<button type="button" onClick={()=>setDialog(`language:${actionMessage.id}`)}>Translate or read aloud</button>}
+        {!!actionMessage.announcement&&data.realtimeEnabled&&(actionMessage.sender_id===actor.id||thread.chatModerator)&&<button type="button" onClick={()=>setDialog(`readership:${actionMessage.id}`)}>View readership</button>}
+        {data.productivityEnabled&&<StaffChatMessageActions conversation={target} row={actionMessage} thread={threadRoot} onChanged={()=>{setQuickRevision(revision=>revision+1);void load();refresh();}} onNotice={setFeedback}/>}
+        {extras&&actionMessage.sender_id!==actor.id&&<button type="button" onClick={()=>{setDialog("");setReport(actionMessage);}}>Report message</button>}
+        {data.canForwardMessages&&current?.kind!=="External"&&current?.kind!=="Meeting"&&destinations.length>0&&<button type="button" onClick={()=>{setDialog("");setForward(actionMessage);}}>Forward</button>}
+        {canPin&&<Quick path="messages/pin" data={{conversation:target,id:actionMessage.id,pinned:actionMessage.pinned?"0":"1"}} refresh={()=>void load()} onDone={()=>setDialog("")}>{actionMessage.pinned?"Unpin":"Pin"}</Quick>}
+        {actionMessage.sender_id===actor.id&&data.messageChanges!=="Locked"&&<button type="button" onClick={()=>editMessage(actionMessage)}>Edit</button>}
+        {(actionMessage.sender_id===actor.id||actor.role==="super_admin"&&data.messageChanges==="Sender or Super Admin")&&data.messageChanges!=="Locked"&&<button type="button" className="chat-remove" onClick={()=>setDialog(`remove:${actionMessage.id}`)}>Remove</button>}
+      </div>
+      {feedback&&<p role="status" className={tools.feedback}>{feedback}</p>}
+      <div className="chat-reaction-picker" aria-label="React to message">{messageReactions.map(emoji=><Quick key={emoji} path="messages/reaction" data={{conversation:target,id:actionMessage.id,emoji}} refresh={()=>void load()} onDone={()=>setDialog("")}>{emoji}</Quick>)}</div>
+    </ChatDialog>}
+    {dialog.startsWith("language:")&&thread.rows.some(row=>row.id===dialog.slice(9)&&!!row.body&&!row.deleted_at)&&<MessageLanguageTools
+      body={value(thread.rows.find(row=>row.id===dialog.slice(9)),"body")} onClose={()=>setDialog("")}/>}
+    {dialog.startsWith("readership:")&&<ChatDialog title="Announcement readership" onClose={()=>setDialog("")}>
+      <AnnouncementReadership conversation={target} message={dialog.slice(11)}/>
+    </ChatDialog>}
+    {dialog.startsWith("receipt:")&&<ChatDialog title="Message receipts" onClose={()=>setDialog("")}>
+      {(["readBy","deliveredBy"] as const).map(field=>{
+        const message=thread.rows.find(row=>row.id===dialog.slice(8));
+        const previousReaders=field==="readBy"&&!data.realtimeEnabled&&message?members.filter(member=>member.id!==actor.id&&value(member,"last_read_at")>=value(message,"created_at")).map(member=>String(member.name)):[];
+        const names=thread.receipts?.[dialog.slice(8)]?.[field]??previousReaders;
+        return names.length>0&&<section className="chat-receipt-list" key={field}><h3>{field==="readBy"?"Read by":"Delivered to"} · {names.length}</h3><ul>{names.map((name,index)=><li key={name+index}>{name}</li>)}</ul></section>;
+      })}
     </ChatDialog>}
     {dialog==="chat-settings"&&current&&extras&&<ChatDialog title="Conversation settings" onClose={()=>setDialog("")}>
       <div className={tools.toolbar}>
+        <Quick path="messages/archive" data={{conversation:target,archived:current.archived?"0":"1"}} refresh={refresh} onDone={()=>setDialog("")}>{current.archived?"Restore conversation":"Archive conversation"}</Quick>
         <Quick path="messages/chat-preference" data={{conversation:target,setting:"favorite",enabled:!currentPref?.favorite}} refresh={refresh}>{currentPref?.favorite?"Remove from favorites":"Add to favorites"}</Quick>
         <Quick path="messages/chat-preference" data={{conversation:target,setting:"muted",enabled:!currentPref?.muted}} refresh={refresh}>{currentPref?.muted?"Unmute alerts":"Mute alerts"}</Quick>
       </div>
@@ -598,20 +794,26 @@ export function Messages({data,actor,refresh}:{data:ChatData;actor:Viewer;refres
       </div>}
       {canManageMetadata&&<ChatMetadataForm channel={current} members={members} metadata={currentMeta} moderators={thread.chatModerators??[]} teams={teams}
         canAssign={canAssignModerator} canChangeTeam={staffFeatureAllowed(actor,"teams","manage")} refresh={()=>{void load();refresh();}}/>}
-      {current.kind!=="Direct"&&current.kind!=="External"&&current.created_by!==actor.id&&<div className={tools.settingsPart}>
+      {current.kind!=="Direct"&&current.kind!=="External"&&current.kind!=="Meeting"&&current.created_by!==actor.id&&<div className={tools.settingsPart}>
         <h3>Membership</h3><p>Leaving ends your access to this conversation.</p>
         <Quick path="messages/chat-leave" data={{conversation:target}} refresh={refresh} onDone={()=>select("")}>Leave conversation</Quick>
       </div>}
     </ChatDialog>}
-    {dialog==="presence"&&presencePrefs&&<ChatDialog title="Presence privacy" onClose={()=>setDialog("")}>
+    {dialog==="presence"&&presencePrefs&&<ChatDialog title={presencePrefs.statusEnabled?"Status and privacy":"Presence privacy"} onClose={()=>setDialog("")}>
       <form method="post" className={tools.settingsPart} onSubmit={event=>{
         event.preventDefault();const initial=new FormData(event.currentTarget);
-        setPresencePreferences({showOnline:initial.has("online"),showLastSeen:initial.has("seen")}).then(()=>{setDialog("");setFeedback("Presence settings saved.");},reason=>setError((reason as Error).message));
+        setPresencePreferences({showOnline:initial.has("online"),showLastSeen:initial.has("seen"),
+          ...(presencePrefs.statusEnabled?{status:initial.get("status") as StaffPresenceStatus,statusText:String(initial.get("statusText")??"")}:{})
+        }).then(()=>{setDialog("");setFeedback("Presence settings saved.");},reason=>setError((reason as Error).message));
       }}><p>Choose what permitted conversation participants can see.</p>
+        {presencePrefs.statusEnabled&&<div className="staff-fields">
+          <label>Availability<select name="status" defaultValue={presencePrefs.status??"auto"}>{Object.entries(staffPresenceLabels).map(([status,label])=><option key={status} value={status}>{label}</option>)}</select></label>
+          <label>Status message<input name="statusText" maxLength={120} defaultValue={presencePrefs.statusText??""}/><small>Displayed to permitted participants while your online status is visible.</small></label>
+        </div>}
         <label><input type="checkbox" name="online" defaultChecked={presencePrefs.showOnline}/> Show when I’m online</label><br/>
         <label><input type="checkbox" name="seen" defaultChecked={presencePrefs.showLastSeen}/> Show my last-seen time</label><br/>
         {error&&<p className="form-error" role="alert">{error}</p>}
-        <button type="submit" className="btn btn-blue btn-small">Save privacy settings</button>
+        <button type="submit" className="btn btn-blue btn-small">Save presence settings</button>
       </form>
     </ChatDialog>}
     {extras&&dialog==="discover"&&<ChatDialog title="Discover channels" onClose={()=>setDialog("")}><DiscoverChannels open={select} refresh={refresh}/></ChatDialog>}
@@ -625,14 +827,17 @@ export function Messages({data,actor,refresh}:{data:ChatData;actor:Viewer;refres
     </ChatDialog>}
     {dialog==="new"&&<ChatDialog title="New conversation" onClose={()=>setDialog("")} className={styles.newDialog} dismissible={!directOpening}>
       <label className="chat-dialog-field">Conversation type<select value={kind} disabled={directOpening} onChange={event=>setKind(event.target.value)}>{creationKinds.map(type=><option key={type}>{type}</option>)}</select></label>
-      {kind==="Direct"&&data.communicationGovernanceEnabled?<DirectPicker onOpening={setDirectOpening} onOpen={conversation=>{setArchived(false);select(conversation);refresh();}}/>
+      {kind==="Direct"&&data.communicationGovernanceEnabled?<DirectPicker recipient={recipient} onOpening={setDirectOpening} onOpen={conversation=>{setArchived(false);select(conversation);refresh();}}/>
       :people.length===0&&!(kind==="Project"&&data.projectChannelSync)?<p>No eligible recipients. Ask your administrator to check department and reporting-manager assignments.</p>:<ActionForm key={kind} path="messages/create" fields={[...(kind==="Direct"?[]:[field("title","Name"),...scope]),
         {name:"members",label:kind==="Direct"?"Teammate":kind==="Project"&&data.projectChannelSync?"Additional participants (project assignees are included automatically)":"Participants",options:options(people),multiple:kind!=="Direct",required:kind!=="Project"||!data.projectChannelSync},
       ]} extra={{kind}} submit={kind==="Direct"?"Open conversation":"Create group"} refresh={refresh} onDone={result=>{if(result.id){setArchived(false);select(result.id);}else setDialog("requests");}}/>}
     </ChatDialog>}
     {dialog==="members"&&current&&<ChatDialog title="Conversation participants" onClose={()=>setDialog("")}>
       <div className="chat-member-list">{members.map(member=><div key={value(member,"id")}><span className="chat-avatar person"><ChatProfilePhoto conversation={target}
-        employee={String(member.id)} onlyInitials={!memberPhotos.has(String(member.id))}>{initials(value(member,"name"))}</ChatProfilePhoto></span><span><strong>{member.name}</strong><small>{member.id===current.created_by?"Conversation owner":thread.chatModerators?.includes(String(member.id))?"Moderator":member.role==="guest"?"Guest":"Participant"}{member.department?` · ${member.department}`:""}</small></span>
+        employee={String(member.id)} onlyInitials={!memberPhotos.has(String(member.id))}>{initials(value(member,"name"))}</ChatProfilePhoto></span><span><strong>{member.name}</strong><small>{member.id===current.created_by?"Conversation owner":thread.chatModerators?.includes(String(member.id))?"Moderator":member.role==="guest"?"Guest":"Participant"}{member.department?` · ${member.department}`:""}</small>
+        {(presence[String(member.id)]?.status||presence[String(member.id)]?.statusText)&&<small className={layout.participantPresence}>
+          {presenceLabel(presence[String(member.id)],actor.timeZone)}{presence[String(member.id)].statusText?` · ${presence[String(member.id)].statusText}`:""}
+        </small>}</span>
         {canMembers&&current.kind!=="Direct"&&member.id!==current.created_by&&<Quick path="messages/member" data={{conversation:target,operation:"remove",employee:member.id}} refresh={()=>{void load();refresh();}}>Remove</Quick>}</div>)}</div>
       {canMembers&&current.kind!=="Direct"&&<ActionForm path="messages/member" fields={[{name:"employee",label:"Invite participant",options:options((data.staff??[]).filter(row=>!members.some(member=>member.id===row.id)&&(current.kind==="External"||row.role!=="Guest"))),required:true}]}
         extra={{conversation:target,operation:"add"}} submit="Add participant" refresh={()=>{void load();refresh();}}/>}

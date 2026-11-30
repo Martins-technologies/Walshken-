@@ -140,7 +140,12 @@ export const conversations = pgTable("conversations", {
   projectId: text("project_id").references(() => projects.id),
   country: text("country"),
   closesAt: text("closes_at"),
-});
+  // The SQL migration defines the tenant FK and clears only this column on parent deletion.
+  meetingId: text("meeting_id"),
+}, (t) => [
+  uniqueIndex("conversations_meeting_chat").on(t.meetingId).where(sql`${t.meetingId} IS NOT NULL`),
+  check("conversations_meeting_link_kind",sql`${t.meetingId} IS NULL OR ${t.kind} = 'Meeting'`),
+]);
 export const members = pgTable("conversation_members", {
   id: key(), conversationId: text("conversation_id").notNull().references(() => conversations.id),
   employeeId: text("employee_id").notNull().references(() => employees.id), lastReadAt: text("last_read_at"), archived: integer("archived").notNull().default(0),

@@ -1,12 +1,25 @@
 import { roleNames, roles } from "./catalog";
 import { staffReadinessEnabled, type StaffPermission } from "./staff-permissions";
-import { workspaceActions, workspaceFeatures, type FeatureRule, type WorkspaceFeature } from "./workspace-features";
+import { staffFeatureAllowed, workspaceActions, workspaceFeatures, type FeatureRule, type WorkspaceFeature } from "./workspace-features";
 import { all, audit, fail, id, integer, json, now, one, pick, requireSuper, run, str, type Actor, type Db } from "./server";
 
 export const workspaceRolesEnabled = () => process.env.WALSHKEN_WORKSPACE_ROLES_ENABLED === "1";
 type AssignedRole = {id:string;name:string;active:boolean};
 type Role = AssignedRole & {description:string;revision:number};
+type FeatureSource = FeatureRule & {principal_type:"role"|"employee"|"department"|"division";principal_id:string};
 const baseRoles = roles.filter(role => role !== "super_admin");
+
+async function workspaceFeatureSources(db:Db,actor:Actor,customId="") {
+  return all<FeatureSource>(db,`SELECT f.feature,f.action,f.effect,f.principal_type,f.principal_id FROM staff_feature_permissions f
+    WHERE f.org_id=? AND (
+      (f.principal_type='role' AND f.principal_id IN (?,?))
+      OR (f.principal_type='employee' AND f.principal_id=?)
+      OR (f.principal_type='division' AND f.principal_id=?)
+      OR (f.principal_type='department' AND (f.principal_id=? OR f.principal_id IN (
+          SELECT unit_id FROM staff_unit_memberships WHERE org_id=? AND employee_id=?
+      )))
+    ) ORDER BY f.principal_type,f.principal_id,f.feature,f.action`,actor.org_id,actor.role,customId,actor.id,actor.division_id,actor.department_id,actor.org_id,actor.id);
+}
 
 export async function addWorkspaceRoleContext(db:Db, actor:Actor):Promise<Actor> {
   if (!workspaceRolesEnabled()) return actor;
@@ -20,21 +33,39 @@ export async function addWorkspaceRoleContext(db:Db, actor:Actor):Promise<Actor>
       JOIN staff_custom_roles r ON r.id=m.role_id AND r.org_id=m.org_id
     WHERE m.org_id=? AND m.employee_id=?`,actor.org_id,actor.id) : null;
   const [workspaceRules, grants] = await Promise.all([
-    all<FeatureRule>(db,`SELECT feature,action,effect FROM staff_feature_permissions
-      WHERE org_id=? AND (
-        (principal_type='role' AND principal_id IN (?,?))
-        OR (principal_type='employee' AND principal_id=?)
-        OR (principal_type='division' AND principal_id=?)
-        OR (principal_type='department' AND (principal_id=? OR principal_id IN (
-            SELECT unit_id FROM staff_unit_memberships WHERE org_id=? AND employee_id=?
-        )))
-      )`,actor.org_id,actor.role,custom?.id??"",actor.id,actor.division_id,actor.department_id,actor.org_id,actor.id),
+    workspaceFeatureSources(db,actor,custom?.id),
     custom?.active && staffReadinessEnabled() ? all<StaffPermission>(db,`
       SELECT id,action,scope_type,scope_id,effect FROM staff_action_permissions
       WHERE org_id=? AND principal_type='role' AND principal_id=?`,actor.org_id,custom.id) : Promise.resolve([]),
   ]);
   return {...actor, workspaceRules, customRoleId:custom?.id, customRoleName:custom?.name,
     customRoleInactive:custom?.active===false, permissions:[...(actor.permissions??[]),...grants]};
+}
+
+async function explainWorkspaceFeature(db:Db, actor:Actor, data:Record<string,unknown>) {
+  const employee=str(data.employee,"employee",80);
+  const feature=pick(data.feature,Object.keys(workspaceFeatures) as WorkspaceFeature[],"feature");
+  const subject=await one<Actor>(db,`SELECT id,org_id,role,name,status,employment_status,department_id,division_id FROM employees
+    WHERE org_id=? AND id=?`,actor.org_id,employee);
+  if(!subject)return fail(404,"Employee unavailable.");
+  const resolved=await addWorkspaceRoleContext(db,subject);
+  const sources=((resolved.workspaceRules??[]) as FeatureSource[]).filter(rule=>rule.feature===feature);
+  const unitIds=sources.filter(rule=>rule.principal_type==="department"||rule.principal_type==="division").map(rule=>rule.principal_id);
+  const units=unitIds.length?await all<{id:string;name:string}>(db,"SELECT id,name FROM units WHERE org_id=? AND id=ANY(?::text[])",actor.org_id,unitIds):[];
+  const names=new Map(units.map(unit=>[unit.id,unit.name]));
+  const sourceName=(rule:FeatureSource)=>rule.principal_type==="employee"?subject.name:
+    rule.principal_id===resolved.customRoleId?resolved.customRoleName:
+      roleNames[rule.principal_id as keyof typeof roleNames]??names.get(rule.principal_id)??rule.principal_id;
+  const suspended=subject.status!=="Active"||subject.employment_status==="Ended";
+  const actions=workspaceActions.map(action=>{
+    const rules=sources.filter(rule=>rule.action===action||(rule.action==="view"&&rule.effect==="deny"));
+    const status=suspended?"Account unavailable":resolved.customRoleInactive?"Role paused":
+      !staffFeatureAllowed(resolved,feature,action)?"Denied by policy":subject.role==="super_admin"?"Protected Super Admin":
+      rules.some(rule=>rule.effect==="allow")?"Allowed within existing scope":"Inherited";
+    return {action,status,sources:rules.map(rule=>({type:rule.principal_type,source:sourceName(rule),
+      action:rule.action,effect:rule.effect}))};
+  });
+  return json({name:subject.name,role:roleNames[subject.role],customRole:resolved.customRoleName??null,feature,actions});
 }
 
 export async function isCustomStaffRole(db:Db, org:string, value:string) {
@@ -70,6 +101,7 @@ async function featurePrincipal(db:Db, actor:Actor, type:string, principal:strin
 export async function workspaceRoleAction(db:Db, actor:Actor, action:string, data:Record<string,unknown>) {
   if (!workspaceRolesEnabled()) return fail(404,"Workspace permissions are unavailable.");
   requireSuper(actor);
+  if(action==="role-explain")return explainWorkspaceFeature(db,actor,data);
   return db.transaction(async tx => {
     await one(tx,"SELECT id FROM organizations WHERE id=? FOR UPDATE",actor.org_id);
     if (action === "role-create" || action === "role-edit" || action === "role-duplicate") {
@@ -149,7 +181,7 @@ export async function workspaceRoleAction(db:Db, actor:Actor, action:string, dat
 export async function workspaceRoleData(db:Db, actor:Actor) {
   requireSuper(actor);
   if (!workspaceRolesEnabled()) return null;
-  const [custom, roster, features, history] = await Promise.all([
+  const [custom, roster, features, history, subjects] = await Promise.all([
     all(db,`SELECT id,name,description,active,revision FROM staff_custom_roles WHERE org_id=? ORDER BY lower(name)`,actor.org_id),
     all(db,`SELECT m.employee_id AS id,m.role_id,e.name,r.name AS role FROM staff_custom_role_members m
       JOIN employees e ON e.id=m.employee_id
@@ -163,6 +195,7 @@ export async function workspaceRoleData(db:Db, actor:Actor) {
     all(db,`SELECT a.id,a.action,a.entity,a.target_id,a.created_at,e.name FROM audit a
       LEFT JOIN employees e ON e.id=a.actor_id WHERE a.org_id=? AND (a.entity IN ('custom role','workspace permission','staff permission')
       OR a.action IN ('Custom role assigned','Custom role assignment removed')) ORDER BY a.created_at DESC,a.id DESC LIMIT 40`,actor.org_id),
+    all(db,`SELECT id,name,role,status FROM employees WHERE org_id=? ORDER BY lower(name),id LIMIT 1000`,actor.org_id),
   ]);
-  return {custom,roster,features,history};
+  return {custom,roster,features,history,subjects};
 }

@@ -3,11 +3,14 @@ import { communicationPolicy, requireDirectPeer, retentionCutoff, staffConversat
 import { chatRestrictionsBlock } from "./staff-chat-extras";
 import { emitStaffChatEvent, staffChatCursor, staffChatEventsAfter, staffChatRealtimeEnabled, writeStaffChatReceipts } from "./staff-chat-events";
 import { staffChannelFeature, staffFeatureAllowed } from "./workspace-features";
-import { all, cookieValue, currentActor, digest, fail, json, needsStaffMfa, now, one, requireStaff, run, str, type Actor, type Db } from "./server";
+import { all, cookieValue, currentActor, digest, fail, json, needsStaffMfa, now, one, pick, requireStaff, run, str, type Actor, type Db } from "./server";
+import { staffPresenceLabels, type StaffPresenceStatus } from "./staff-presence";
 
 const milliseconds=(seconds:number)=>new Date(Date.now()+seconds*1000).toISOString();
 const encoder=new TextEncoder();
 const interval=900;
+const presenceStatuses=Object.keys(staffPresenceLabels) as StaffPresenceStatus[];
+const presenceStatusEnabled=()=>process.env.WALSHKEN_STAFF_PRESENCE_STATUS_ENABLED==="1";
 
 export async function staffChatActor(db:Db,request:Request) {
   if(!staffChatRealtimeEnabled())return fail(404,"Real-time staff messaging is unavailable.");
@@ -41,15 +44,30 @@ export async function staffChatHeartbeat(db:Db,actor:Actor,session:string) {
 }
 
 export async function staffChatPresencePreferences(db:Db,actor:Actor,data?:Record<string,unknown>) {
+  const statuses=presenceStatusEnabled();
   if(data){
     if(typeof data.showOnline!=="boolean"||typeof data.showLastSeen!=="boolean")return fail(400,"Choose a valid visibility setting.");
-    await run(db,`INSERT INTO staff_chat_presence_preferences(org_id,employee_id,show_online,show_last_seen,updated_at)
+    const hasStatus=data.status!==undefined;
+    const hasText=data.statusText!==undefined;
+    if(hasStatus||hasText){
+      if(!statuses)return fail(404,"Availability status is unavailable.");
+      const status=hasStatus?pick(data.status,presenceStatuses,"availability status"):"auto";
+      const statusText=hasText?str(data.statusText,"status message",120,false):"";
+      await run(db,`INSERT INTO staff_chat_presence_preferences(org_id,employee_id,show_online,show_last_seen,manual_status,status_text,updated_at)
+        VALUES(?,?,?,?,?,?,?) ON CONFLICT(org_id,employee_id) DO UPDATE SET
+        show_online=excluded.show_online,show_last_seen=excluded.show_last_seen,updated_at=excluded.updated_at,
+        manual_status=CASE WHEN ?::boolean THEN excluded.manual_status ELSE staff_chat_presence_preferences.manual_status END,
+        status_text=CASE WHEN ?::boolean THEN excluded.status_text ELSE staff_chat_presence_preferences.status_text END`,
+      actor.org_id,actor.id,data.showOnline,data.showLastSeen,status,statusText,now(),hasStatus,hasText);
+    }else await run(db,`INSERT INTO staff_chat_presence_preferences(org_id,employee_id,show_online,show_last_seen,updated_at)
       VALUES(?,?,?,?,?) ON CONFLICT(org_id,employee_id) DO UPDATE SET show_online=excluded.show_online,
         show_last_seen=excluded.show_last_seen,updated_at=excluded.updated_at`,actor.org_id,actor.id,data.showOnline,data.showLastSeen,now());
   }
-  const row=await one<{show_online:boolean;show_last_seen:boolean}>(db,`SELECT show_online,show_last_seen FROM staff_chat_presence_preferences
+  const row=await one<{show_online:boolean;show_last_seen:boolean;manual_status?:StaffPresenceStatus;status_text?:string}>(db,
+    `SELECT show_online,show_last_seen${statuses?",manual_status,status_text":""} FROM staff_chat_presence_preferences
     WHERE org_id=? AND employee_id=?`,actor.org_id,actor.id);
-  return {showOnline:row?.show_online??true,showLastSeen:row?.show_last_seen??false};
+  return {showOnline:row?.show_online??true,showLastSeen:row?.show_last_seen??false,
+    ...(statuses?{statusEnabled:true,status:row?.manual_status??"auto",statusText:row?.status_text??""}:{})};
 }
 
 export async function staffChatActivity(db:Db,actor:Actor,target:string) {
@@ -57,9 +75,12 @@ export async function staffChatActivity(db:Db,actor:Actor,target:string) {
   if(!target)return json({presence:{},typing:[],preferences});
   return db.transaction(async tx=>{
     await authorizedChat(tx,actor,target);
-    const participants=await all<{id:string;online:boolean|null;last_seen_at:string|null;typing:boolean}>(tx,`SELECT e.id,
+    const statuses=presenceStatusEnabled();
+    const participants=await all<{id:string;online:boolean|null;last_seen_at:string|null;typing:boolean;manual_status?:StaffPresenceStatus|null;status_text?:string|null}>(tx,`SELECT e.id,
       CASE WHEN COALESCE(pref.show_online,true) THEN online.is_online END AS online,
       CASE WHEN pref.show_last_seen AND NOT online.is_online THEN online.last_seen_at END AS last_seen_at,
+      ${statuses?`CASE WHEN pref.show_online AND online.is_online THEN NULLIF(pref.manual_status,'auto') END AS manual_status,
+      CASE WHEN pref.show_online AND online.is_online THEN NULLIF(pref.status_text,'') END AS status_text,`:""}
       EXISTS (SELECT 1 FROM staff_chat_typing t JOIN sessions s ON s.id=t.session_id AND s.employee_id=t.employee_id
         WHERE t.org_id=e.org_id AND t.employee_id=e.id AND t.conversation_id=? AND t.expires_at>?
           AND s.ended_at IS NULL AND s.expires_at>?) AS typing
@@ -71,7 +92,8 @@ export async function staffChatActivity(db:Db,actor:Actor,target:string) {
         WHERE p.org_id=e.org_id AND p.employee_id=e.id) online ON true
       WHERE member.conversation_id=? AND e.id<>? AND e.status='Active' AND e.employment_status<>'Ended' AND e.role<>'guest'`,
     target,now(),now(),actor.org_id,milliseconds(-38),now(),target,actor.id);
-    const presence=Object.fromEntries(participants.map(row=>[row.id,{online:row.online,lastSeen:row.last_seen_at}]));
+    const presence=Object.fromEntries(participants.map(row=>[row.id,{online:row.online,lastSeen:row.last_seen_at,
+      ...(statuses?{status:row.manual_status??null,statusText:row.status_text??null}:{})}]));
     return json({presence,typing:participants.filter(row=>row.typing).map(row=>row.id),preferences});
   });
 }

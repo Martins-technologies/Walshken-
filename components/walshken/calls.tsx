@@ -15,7 +15,7 @@ import type { RecordingCategory } from "@/lib/walshken/meeting-recording-policy"
 
 type Details={meeting:RecordRow;members:RecordRow[];externalGuests?:RecordRow[];recordings:RecordRow[];attendance:RecordRow[];host:boolean;canRecord:boolean;recordingActive:boolean;consentText:string;
   recordingStatus:string|null;recordingBlocker:string|null;stopPending:boolean;recordingAllowed:boolean;consentRequired:boolean;canStopRecording:boolean;canRequestRecording:boolean;canDecideRecording:boolean;recordingRequest:{id:string;status:string}|null;
-  canAcceptInstant?:boolean;canDeclineInstant?:boolean};
+  canAcceptInstant?:boolean;canDeclineInstant?:boolean;meetingChatAvailable?:boolean};
 type Access={token:string;serverUrl:string;mode:string;endsAt:string;canPublish:boolean};
 type Devices={audioEnabled:boolean;videoEnabled:boolean;audioDeviceId?:string;videoDeviceId?:string;username:string};
 const elapsed=(seconds:number)=>{const minutes=Math.floor(Math.max(0,seconds)/60);return `${Math.floor(minutes/60)}h ${minutes%60}m ${Math.floor(Math.max(0,seconds)%60)}s`;};
@@ -134,6 +134,7 @@ export function Calls({data,actor,refresh}:{data:ViewData;actor:Viewer;refresh:(
   const [focus,setFocus]=useState(""),[detail,setDetail]=useState<Details|null>(null),[tab,setTab]=useState("Upcoming"),[search,setSearch]=useState("");
   const [dialog,setDialog]=useState(""),[notice,setNotice]=useState(""),[error,setError]=useState(""),[loadError,setLoadError]=useState(""),[busy,setBusy]=useState(false);
   const [guestLink,setGuestLink]=useState("");
+  const [meetingChatLink,setMeetingChatLink]=useState("");
   const [manualGuestCopy,setManualGuestCopy]=useState(false);
   const guestLinkInput=useRef<HTMLInputElement>(null);
   const [recordingPlayback,setRecordingPlayback]=useState<{recording:string;url:string}|null>(null);
@@ -177,6 +178,7 @@ export function Calls({data,actor,refresh}:{data:ViewData;actor:Viewer;refresh:(
     if(access)return;
     prejoinFor.current=openDeviceCheck?id:"";
     setFocus(id);setError("");setNotice("");setDevices(null);setReconnect(false);
+    setMeetingChatLink("");
     const url=new URL(window.location.href);
     if(id)url.searchParams.set("meeting",id);else url.searchParams.delete("meeting");
     url.searchParams.delete("answer");
@@ -191,6 +193,14 @@ export function Calls({data,actor,refresh}:{data:ViewData;actor:Viewer;refresh:(
     if(busy)return;setBusy(true);setError("");setNotice("");
     try{
       const result=await api(`calls/${action}`,{id:focus,...extra});
+      if(action==="meeting-chat"){
+        if(typeof result.conversation!=="string")throw new Error("Meeting chat is unavailable.");
+        if(selected.current!==focus)return;
+        const href="/staff/messages?conversation="+encodeURIComponent(result.conversation);
+        if(access)setMeetingChatLink(href);
+        else window.location.assign(href);
+        return;
+      }
       setNotice(result.message??(action==="leave"?"You left the call.":result.url?"Recording access authorized.":"Saved."));
       if(action==="accept")setPreview(true);
       if(result.url){
@@ -228,7 +238,7 @@ export function Calls({data,actor,refresh}:{data:ViewData;actor:Viewer;refresh:(
   const recordRequest=detail?.recordingRequest;
   const enableInvites=!!data.guestInvites;
   const externalFields:Field[]=[
-    {name:"externalEmails",label:"External email addresses",type:"textarea",placeholder:"Separate addresses with a comma or a new line",max:6000},
+    {name:"externalEmails",label:"External guests",type:"textarea",placeholder:"Jane Doe <jane@example.com> or email only. Enter one guest per line.",max:6000},
   ];
   const meetingZone=Intl.DateTimeFormat().resolvedOptions().timeZone||actor.timeZone||"UTC";
   const zoneField:Field={name:"timeZone",label:"Meeting time zone (IANA)",value:meetingZone,placeholder:"America/Edmonton",max:70,required:true};
@@ -281,6 +291,13 @@ export function Calls({data,actor,refresh}:{data:ViewData;actor:Viewer;refresh:(
           <header className="call-detail-heading"><div><div className="row-actions"><Status>{m.cancelled_at?"Cancelled":!open?value(m,"end_reason")==="No answer"?"No answer":"Ended":access?"In call":m.started_at?"Live meeting":m.instant_invitation_expires_at?"Instant call":"Scheduled"}</Status><span>{m.mode} · {m.waiting_room?"Waiting room on":"Invited access"}</span></div><h3 ref={headerRef} tabIndex={-1}>{m.title}</h3><p>{date(actor,m.starts_at)}{organizer?` · Hosted by ${m.organizer_id===actor.id?"you":organizer}`:""}</p></div><button className="btn btn-outline btn-small" type="button" onClick={()=>void copyLink(focus)}><Icon name="external" size={16}/>Copy staff link</button></header>
           {enableInvites&&!!m.guest_description&&<p className="call-message">{m.guest_description}</p>}
           {enableInvites&&!!m.guest_instructions&&<p className="call-message">{m.guest_instructions}</p>}
+          {detail?.meetingChatAvailable&&<div className="row-actions">
+            {meetingChatLink?<a href={meetingChatLink} target={access?"_blank":undefined} rel="noopener" className="btn btn-outline btn-small">
+              <Icon name="message" size={16}/>{access?"Open meeting chat in new tab":"Open meeting chat"}
+            </a>:<button type="button" disabled={busy} onClick={()=>void act("meeting-chat")} className="btn btn-outline btn-small">
+              <Icon name="message" size={16}/>Meeting chat
+            </button>}
+          </div>}
           <div className="call-summary"><span><Icon name="clock" size={16}/>{duration}</span><span><Icon name="users" size={16}/>{connected} connected</span><span><Icon name="lock" size={16}/>{m.locked_at?"Locked":"Invited participants only"}</span>{detail?.recordingActive&&<strong className="recording-indicator" role="status"><i/>{detail.stopPending||detail.recordingStatus==="Stopping"?"Recording stop pending":detail.recordingStatus==="Starting"?"Recording starting":"Recording"}</strong>}</div>
           {!access&&canRespondToRecording&&<section className="call-consent" aria-label="Recording consent">
             <div className="call-consent-heading"><strong><Icon name="shield" size={18}/> Recording consent</strong><Status>{ownConsent===1?"Consent given":ownConsent===0?"Declined":"No response"}</Status></div>

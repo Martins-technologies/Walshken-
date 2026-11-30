@@ -4,6 +4,9 @@ import {copyFileSync,mkdirSync,mkdtempSync,rmSync,symlinkSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {setTimeout as wait} from "node:timers/promises";
+import {GET as DraftGet,PUT as DraftPut} from "../app/api/staff-chat-drafts/route.ts";
+import {purgeExpiredStaffChatDrafts} from "../lib/walshken/staff-chat-drafts.ts";
+import {shiftChatMentions} from "../components/walshken/use-staff-chat-drafts.ts";
 import {GET,POST} from "../app/api/staff-chat/[action]/route.ts";
 import {GET as WorkspaceGet,POST as WorkspacePost} from "../app/api/workspace/[...parts]/route.ts";
 import {database,digest,now,one,run} from "../lib/walshken/server.ts";
@@ -13,7 +16,7 @@ symlinkSync(join(root,"drizzle"),join(sandbox,"drizzle"),"dir");
 const migrations=join(sandbox,"supabase","migrations");
 mkdirSync(migrations,{recursive:true});
 for(const name of ["20261124192707_staff_readiness.sql","20261125231710_staff_unit_memberships.sql","20261125232141_communication_directory_governance.sql","20261130200000_staff_chat_realtime.sql",
-  "20261201110000_custom_staff_roles.sql","20261201112000_staff_chat_extras.sql"])
+  "20261201020100_staff_chat_drafts.sql","20261201110000_custom_staff_roles.sql","20261201112000_staff_chat_extras.sql","20261201123500_staff_presence_status.sql"])
   copyFileSync(join(root,"supabase","migrations",name),join(migrations,name));
 process.chdir(sandbox);process.on("exit",()=>rmSync(sandbox,{recursive:true,force:true}));
 process.env.WALSHKEN_STAFF_CHAT_REALTIME_ENABLED="1";
@@ -119,6 +122,36 @@ try{
   await run(db,"UPDATE staff_chat_presence SET last_seen_at=? WHERE employee_id=?",expires(-90),anna.id);
   const privatePresence=(await realtime("activity?conversation="+conversation,200,bashir)).presence[anna.id];
   assert.equal(privatePresence.online,null);assert.ok(privatePresence.lastSeen);
+  await realtime("preferences",404,anna,{showOnline:true,showLastSeen:false,status:"busy"});
+  process.env.WALSHKEN_STAFF_PRESENCE_STATUS_ENABLED="1";
+  await realtime("heartbeat",200,anna,{});
+  await realtime("preferences",400,anna,{showOnline:true,showLastSeen:false,status:"invalid",statusText:"Working"});
+  await realtime("preferences",400,anna,{showOnline:true,showLastSeen:false,status:"dnd",statusText:"a".repeat(121)});
+  for(const status of ["available","busy","away","dnd"]){
+    const preferences=(await realtime("preferences",200,anna,{showOnline:true,showLastSeen:false,status,statusText:"Reviewing documents"})).preferences;
+    assert.equal(preferences.status,status);
+    assert.equal(preferences.statusEnabled,true);
+    assert.deepEqual((await realtime("activity?conversation="+conversation,200,bashir)).presence[anna.id],
+      {online:true,lastSeen:null,status,statusText:"Reviewing documents"});
+  }
+  await realtime("activity?conversation="+conversation,404,outsider);
+  await realtime("preferences",200,anna,{showOnline:false,showLastSeen:true});
+  assert.deepEqual((await realtime("activity?conversation="+conversation,200,bashir)).presence[anna.id],
+    {online:null,lastSeen:null,status:null,statusText:null});
+  const restored=(await realtime("preferences",200,anna,{showOnline:true,showLastSeen:true})).preferences;
+  assert.equal(restored.status,"dnd");
+  assert.equal(restored.statusText,"Reviewing documents");
+  await run(db,"UPDATE staff_chat_presence SET last_seen_at=? WHERE employee_id=?",expires(-90),anna.id);
+  const offlineStatus=(await realtime("activity?conversation="+conversation,200,bashir)).presence[anna.id];
+  assert.equal(offlineStatus.online,false);
+  assert.ok(offlineStatus.lastSeen);
+  assert.equal(offlineStatus.status,null);
+  assert.equal(offlineStatus.statusText,null);
+  await realtime("heartbeat",200,anna,{});
+  await realtime("preferences",200,anna,{showOnline:true,showLastSeen:true,status:"auto",statusText:""});
+  assert.deepEqual((await realtime("activity?conversation="+conversation,200,bashir)).presence[anna.id],
+    {online:true,lastSeen:null,status:null,statusText:null});
+  delete process.env.WALSHKEN_STAFF_PRESENCE_STATUS_ENABLED;
 
   await recipient.reader.cancel();
   const missed=(await api("messages/send",201,anna,{conversation,body:"Persisted while disconnected",requestId:randomUUID()})).id;
@@ -142,6 +175,14 @@ await run(db,"UPDATE sessions SET ended_at=NULL WHERE id=?",bashir.session);
 const source=(await api("messages/create",201,anna,{kind:"Group",title:"Announcements",members:[bashir.id]})).id;
 const destination=(await api("messages/create",201,anna,{kind:"Group",title:"Updates",members:[bashir.id]})).id;
 const announcement=await api("messages/send",201,anna,{conversation:source,body:"Classified announcement",announcement:true,priority:true,format:"formatted",requestId:randomUUID()});
+const readership={conversation:source,message:announcement.id};
+assert.deepEqual(await api("messages/chat-announcement-stats",200,anna,readership),{delivered:0,read:0});
+await api("messages/chat-announcement-stats",403,bashir,readership);
+await api("messages/chat-announcement-stats",404,outsider,readership);
+await realtime("ack",200,bashir,{conversation:source,delivered:[announcement.id],read:[]});
+assert.deepEqual(await api("messages/chat-announcement-stats",200,anna,readership),{delivered:1,read:0});
+await realtime("ack",200,bashir,{conversation:source,delivered:[announcement.id],read:[announcement.id]});
+assert.deepEqual(await api("messages/chat-announcement-stats",200,anna,readership),{delivered:1,read:1});
 await api("messages/forward",403,anna,{conversation:source,id:announcement.id,destination:conversation});
 await api("messages/forward",201,anna,{conversation:source,id:announcement.id,destination});
 const preserved=(await api(`conversation/${destination}`,200,anna)).rows[0];
@@ -155,4 +196,49 @@ assert.equal((await api(`conversation/${destination}`,200,bashir)).rows.length,0
 await api(`conversation/${destination}?focus=${preserved.id}`,404,bashir);
 assert.equal((await api("view/messages",200,bashir)).rows.find(row=>row.id===destination).preview,null);
 assert.equal((await realtime("ack",200,bashir,{conversation:destination,delivered:[preserved.id],read:[preserved.id]})).changed,0);
-console.log("PASS forwarded announcements retain their classification and stay hidden across preview, thread, deep link, and delivery acknowledgment.");
+console.log("PASS receipt-based announcement readership, author/moderator protection, and forwarding classification across preview, thread, deep link, and delivery acknowledgment.");
+
+
+process.env.WALSHKEN_STAFF_CHAT_DRAFTS_ENABLED="1";
+async function draft(user, status, conversation, thread="", values, requestOrigin=origin){
+  const url=new URL("/api/staff-chat-drafts",origin);
+  url.search=new URLSearchParams({conversation,thread});
+  const request=new Request(url,{
+    headers:{origin:requestOrigin,...(user?{cookie:user.cookie}:{}),...(values?{"content-type":"application/json"}:{})},
+    method:values?"PUT":"GET",body:values?JSON.stringify({conversation,thread,...values}):undefined,
+  });
+  const response=await (values?DraftPut:DraftGet)(request);
+  const result=await response.json();
+  assert.equal(response.status,status,JSON.stringify(result));
+  assert.equal(response.headers.get("cache-control"),"no-store");
+  return result;
+}
+const pendingDraft={body:"  Remember @Bashir QA  ",mentions:[{employee:bashir.id,text:"@Bashir QA",start:11}],formatted:true,announcement:false,priority:false,revision:0};
+assert.deepEqual(shiftChatMentions(pendingDraft,"• "+pendingDraft.body),[{employee:bashir.id,text:"@Bashir QA",start:13}]);
+assert.deepEqual(shiftChatMentions(pendingDraft,"  Remember @Bashir Z  "),[],"editing selected mention text drops the explicit recipient");
+await draft(null,401,conversation);
+await draft(outsider,404,conversation);
+await draft(incomplete,403,conversation);
+await draft(anna,403,conversation,"",pendingDraft,"https://not-walshken.test");
+assert.equal((await draft(anna,200,conversation,"",pendingDraft)).revision,1);
+assert.equal((await draft(anna,200,conversation)).body,pendingDraft.body);
+assert.deepEqual((await draft(anna,200,conversation)).mentions,pendingDraft.mentions);
+assert.equal((await draft(bashir,200,conversation)).body,"","a fellow member cannot read another member’s unsent text");
+await draft(anna,409,conversation,"",pendingDraft);
+const threadRoot=(await api("messages/send",201,anna,{conversation,body:"A distinct thread",requestId:randomUUID()})).id;
+assert.equal((await draft(anna,200,conversation,threadRoot)).body,"");
+await draft(anna,200,conversation,threadRoot,{...pendingDraft,body:"Thread draft",mentions:[]});
+await draft(anna,404,source,threadRoot,{...pendingDraft,body:"Wrong thread",mentions:[]});
+await draft(bashir,404,source,announcement.id);
+await draft(anna,400,conversation,"",{...pendingDraft,revision:1,mentions:[{...pendingDraft.mentions[0],start:0}]});
+assert.equal((await draft(anna,200,conversation)).body,pendingDraft.body);
+assert.equal((await draft(anna,200,conversation,threadRoot)).body,"Thread draft");
+await run(db,"UPDATE staff_chat_drafts SET updated_at='2000-01-01T00:00:00.000Z' WHERE thread_id=?",threadRoot);
+assert.equal((await draft(anna,200,conversation,threadRoot)).body,"");
+await purgeExpiredStaffChatDrafts(db);
+assert.equal((await draft(anna,200,conversation,threadRoot)).revision,0);
+await draft(bashir,200,destination,"",{...pendingDraft,mentions:[],body:"Leave this group"});
+await api("messages/chat-leave",200,bashir,{conversation:destination});
+assert.equal(await one(db,"SELECT body FROM staff_chat_drafts WHERE employee_id=? AND conversation_id=?",bashir.id,destination),null);
+await draft(bashir,404,destination);
+console.log("PASS private persistent chat/thread drafts, whitespace and explicit mention positions, access revocation, expiry, and revision conflicts.");

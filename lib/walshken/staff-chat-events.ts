@@ -49,6 +49,7 @@ export async function claimStaffChatRequest(db:Db,actor:Actor,conversation:strin
   if(typeof data.requestId!=="string"||!requestPattern.test(data.requestId))return fail(400,"Use a valid message request ID.");
   const key=data.requestId.toLowerCase();
   const fields=["body","reply","mentions","mention","groupMention","document","thread","format","announcement","priority"];
+  if(data.documents!==undefined)fields.push("documents");
   const hash=createHash("sha256").update(JSON.stringify(fields.map(field=>data[field]??null))).digest("hex");
   const inserted=await run(db,`INSERT INTO staff_chat_send_requests(org_id,employee_id,conversation_id,request_id,request_hash,message_id,created_at)
     VALUES(?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`,actor.org_id,actor.id,conversation,key,hash,reservedMessage,now());
