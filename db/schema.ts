@@ -23,7 +23,7 @@ export const units = pgTable("units", {
 }, (t) => [uniqueIndex("unit_name_unique").on(t.orgId, t.kind, t.name)]);
 export const employees = pgTable("employees", {
   id: key(), orgId: text("org_id").notNull().references(() => organizations.id),
-  authId: text("auth_id").unique(), employeeNo: text("employee_no").notNull(), name: text("name").notNull(), email: text("email").notNull().unique(),
+  authId: text("auth_id").unique(), employeeNo: text("employee_no").notNull(), name: text("name").notNull(), email: text("email").unique(), loginUsername: text("login_username"),
   role: text("role").notNull(), status: text("status").notNull().default("Active"), title: text("title").notNull().default(""),
   departmentId: text("department_id").references(() => units.id), divisionId: text("division_id").references(() => units.id),
   officeId: text("office_id").references(() => units.id), managerId: text("manager_id"),
@@ -35,10 +35,13 @@ export const employees = pgTable("employees", {
   leaveDays: integer("leave_days"), holidayDays: integer("holiday_days"), workSchedule: text("work_schedule"), holidayCalendar: text("holiday_calendar"),
   firstLoginAt: text("first_login_at"), createdAt: stamp(), activatedAt: text("activated_at"), lastLoginAt: text("last_login_at"),
 }, (t) => [uniqueIndex("org_employee_no_unique").on(t.orgId, t.employeeNo), index("employee_manager_idx").on(t.orgId, t.managerId),
+  uniqueIndex("employees_org_login_username_unique").on(t.orgId,t.loginUsername).where(sql`${t.loginUsername} IS NOT NULL`),
+  check("employees_login_username_check",sql`${t.loginUsername} IS NULL OR ${t.loginUsername} ~ '^[a-z0-9][a-z0-9._-]{0,59}$'`),
+  check("employees_sign_in_identifier_required",sql`${t.email} IS NOT NULL OR ${t.loginUsername} IS NOT NULL`),
   check("employee_employment_status", sql`${t.employmentStatus} in ('Active','On leave','Ended')`)]);
 export const sessions = pgTable("sessions", {
   id: key(), employeeId: text("employee_id").notNull().references(() => employees.id),
-  createdAt: stamp(), expiresAt: text("expires_at").notNull(), endedAt: text("ended_at"), agent: text("agent").notNull(),
+  createdAt: stamp(), expiresAt: text("expires_at").notNull(), endedAt: text("ended_at"), agent: text("agent").notNull(), mfaVerifiedAt: text("mfa_verified_at"),
 }, (t) => [index("employee_sessions_idx").on(t.employeeId, t.expiresAt)]);
 export const audit = pgTable("audit", {
   id: key(), orgId: text("org_id").notNull().references(() => organizations.id), actorId: text("actor_id"),
@@ -234,7 +237,7 @@ export const fileObjects = pgTable("file_objects", {
 });
 export const credentials = pgTable("credentials", {
   employeeId: text("employee_id").primaryKey().references(() => employees.id),
-  passwordHash: text("password_hash").notNull(), updatedAt: stamp("updated_at"),
+  passwordHash: text("password_hash").notNull(), updatedAt: stamp("updated_at"), temporaryPasswordExpiresAt: text("temporary_password_expires_at"),
 });
 export const staffMfa = pgTable("staff_mfa", {
   employeeId: text("employee_id").primaryKey().references(() => employees.id, { onDelete: "cascade" }),
