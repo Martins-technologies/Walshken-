@@ -1,12 +1,20 @@
+import { requireChatFeature, requireStaffFeature } from "./workspace-authorization";
+import { staffChannelFeature, staffFeatureAllowed, workspaceAction } from "./workspace-features";
 import { authorizedDirectReply, checkDirect, communicationAccess, communicationGovernanceEnabled, communicationGroupPeople, communicationPeople,
   directPeer, eligibleGroupPeer, inCommunicationDepartment, existingDirect, mustConfirmCrossDepartment } from "./communication-access";
 import { communicationContent, communicationOversight, communicationSupport, communicationVisibility } from "./communication-management";
-import { documentEvaluation } from "./document-access";
-import { attachableDocuments, messageDocumentName, messageDocumentsEnabled, shareMessageDocument } from "./message-documents";
+import { chatDocumentUploadsEnabled, documentContext, documentEvaluation, documentMask } from "./document-access";
+import { permissionBit } from "./document-types";
+import { attachableDocuments, messageDocumentName, messageDocumentsEnabled, shareMessageDocument, uploadMessageDocumentFile } from "./message-documents";
+import { projectChannelRestriction, projectChannelSyncEnabled, projectLifecycleEnabled, projectScope, syncProjectConversationMembers } from "./project-authority";
+import { chatChannelAccessFilter, chatListExtras, chatRestrictionsBlock, chatThreadControl, chatThreadExtras, chatThreadSettings,
+  saveChatSendExtras, staffChatCanModerate, staffChatExtraAction } from "./staff-chat-extras";
+import { claimStaffChatRequest, emitStaffChatEvent, readStaffChatReceipts, staffChatAnnouncementVisibility, staffChatRealtimeEnabled, writeStaffChatReceipts } from "./staff-chat-events";
+import { taskDataset } from "./tasks";
 import { messageReactions } from "./catalog";
 import {
   all, audit, canManage, canSuper, colleague, country, datetime, fail, id, json, notify, now, one,
-  pick, requireStaff, run, stmt, str, throttle, type Actor, type Db, type Row,
+  pick, requireStaff, run, staffActorWithAccess, stmt, str, throttle, type Actor, type Db, type Row,
 } from "./server";
 
 function memberIds(value:unknown, max=100) {
@@ -37,23 +45,41 @@ export function retentionCutoff(days: number) {
   return days ? new Date(Date.now() - days * 86_400_000).toISOString() : "";
 }
 
-function activeChannels(actor: Actor, policy: CommunicationPolicy) {
+function projectConversationScope(actor: Actor) {
+  if (!staffFeatureAllowed(actor,"projects")) return {sql:"1=0",args:[]};
+  if (projectLifecycleEnabled()) return projectScope(actor, "read", taskDataset());
+  return {
+    sql: `(?=1 OR p.owner_id=? OR p.department_id=? OR EXISTS (
+      SELECT 1 FROM tasks t WHERE t.project_id=p.id AND t.org_id=p.org_id AND t.employee_id=?))`,
+    args: [canSuper(actor)?1:0, actor.id, actor.department_id, actor.id],
+  };
+}
+
+export function staffConversationPredicate(actor: Actor, policy: CommunicationPolicy) {
   const additionalDepartments = communicationGovernanceEnabled() && actor.role !== "guest";
+  const project = projectConversationScope(actor);
+  const chat = chatChannelAccessFilter(actor);
+  const synced = projectChannelSyncEnabled();
+  const visibleKinds = conversationKinds.filter(kind=>staffFeatureAllowed(actor,staffChannelFeature(kind)));
   return {sql:`c.status='Active' AND (c.closes_at IS NULL OR c.closes_at>?)
+    AND c.kind=ANY(?::text[])
     AND (?=1 OR c.kind<>'External') AND (?=0 OR c.kind='External')
     AND (c.kind<>'Private' OR ?=1)
     AND ((?=1 AND c.created_by=?) OR (
       (c.department_id IS NULL OR c.department_id=?${additionalDepartments ? ` OR EXISTS(SELECT 1 FROM staff_unit_memberships r
         WHERE r.org_id=c.org_id AND r.employee_id=? AND r.unit_id=c.department_id)` : ""})
       AND (c.country IS NULL OR c.country=?)
-      AND (c.project_id IS NULL OR EXISTS (SELECT 1 FROM projects p WHERE p.id=c.project_id AND p.org_id=c.org_id
-        AND (p.owner_id=? OR p.department_id=? OR EXISTS (SELECT 1 FROM tasks t WHERE t.project_id=p.id AND t.employee_id=?))))
-    ))`,
-    args:[now(),policy.external_messaging,actor.role==="guest"?1:0,canManage(actor)?1:0,canSuper(actor)?1:0,actor.id,
-      actor.department_id,...(additionalDepartments?[actor.id]:[]),actor.country,actor.id,actor.department_id,actor.id]};
+      AND (c.project_id IS NULL OR EXISTS (SELECT 1 FROM projects p
+        JOIN employees owner ON owner.id=p.owner_id AND owner.org_id=p.org_id
+        WHERE p.id=c.project_id AND p.org_id=c.org_id AND (${project.sql})))
+    )) AND (${chat.sql})${synced ? ` AND (c.kind<>'Project' OR NOT (${projectChannelRestriction()}) OR NOT EXISTS (
+      SELECT 1 FROM conversation_members managed WHERE managed.conversation_id=c.id
+        AND managed.employee_id=? AND managed.project_managed))` : ""}`,
+    args:[now(),visibleKinds,policy.external_messaging,actor.role==="guest"?1:0,canManage(actor)?1:0,canSuper(actor)?1:0,actor.id,
+      actor.department_id,...(additionalDepartments?[actor.id]:[]),actor.country,...project.args,...chat.args,...(synced?[actor.id]:[])]};
 }
 export async function calendarTeams(db: Db, actor: Actor) {
-  const filter = activeChannels(actor, await communicationPolicy(db, actor));
+  const filter = staffConversationPredicate(actor, await communicationPolicy(db, actor));
   return all<{ id: string; name: string; members: string[] }>(db, `SELECT c.id,c.title AS name,
     ARRAY(SELECT m.employee_id FROM conversation_members m WHERE m.conversation_id=c.id) AS members
     FROM conversations c JOIN conversation_members mine ON mine.conversation_id=c.id AND mine.employee_id=?
@@ -61,13 +87,23 @@ export async function calendarTeams(db: Db, actor: Actor) {
 }
 
 async function channel(db:Db, actor:Actor, target:string, policy:CommunicationPolicy) {
-  const filter=activeChannels(actor,policy);
+  const filter=staffConversationPredicate(actor,policy);
   const row=await one<ChannelScope & {id:string;created_by:string;title:string}>(db,`SELECT c.id,c.created_by,c.kind,c.title,c.department_id,c.project_id,c.country,c.closes_at FROM conversations c
     JOIN conversation_members m ON m.conversation_id=c.id WHERE c.id=? AND c.org_id=? AND m.employee_id=? AND ${filter.sql} FOR SHARE OF c FOR KEY SHARE OF m`,target,actor.org_id,actor.id,...filter.args);
   if(!row) return fail(404,"Conversation not found.");
   return row;
 }
-async function requireDirectPeer(db: Db, actor: Actor, conversation: string) {
+export async function staffConversationAccess(db: Db, actor: Actor, target: string) {
+  return channel(db, actor, target, await communicationPolicy(db, actor));
+}
+export async function staffConversationIds(db: Db, actor: Actor) {
+  const filter = staffConversationPredicate(actor, await communicationPolicy(db, actor));
+  const rows = await all<{id:string}>(db, `SELECT c.id FROM conversations c
+    JOIN conversation_members m ON m.conversation_id=c.id AND m.employee_id=?
+    WHERE c.org_id=? AND (${filter.sql})`, actor.id, actor.org_id, ...filter.args);
+  return rows.map(row=>row.id);
+}
+export async function requireDirectPeer(db: Db, actor: Actor, conversation: string) {
   if (communicationGovernanceEnabled()) {
     if (!await authorizedDirectReply(db,actor,conversation)) return fail(403, "This teammate is outside your current messaging scope.");
     return;
@@ -80,36 +116,61 @@ async function requireDirectPeer(db: Db, actor: Actor, conversation: string) {
   if (!peer) return fail(403, "This teammate is outside your current messaging scope.");
 }
 export async function messageDocumentChoices(db: Db, actor: Actor, conversation: string, query: string) {
+  requireStaffFeature(actor,"files");
+  requireStaffFeature(actor,"documents");
   if (!messageDocumentsEnabled()) return fail(404, "Document attachments are unavailable.");
   await throttle(db, `message-documents:${actor.id}`, 60, 60_000);
   return db.transaction(async (tx) => {
     const target = await channel(tx, actor, str(conversation, "conversation", 80), await communicationPolicy(tx, actor));
     if (target.kind === "External") return fail(403, "Document attachments are for internal conversations.");
     if (target.kind === "Direct") await requireDirectPeer(tx, actor, target.id);
-    return json({ documents: await attachableDocuments(tx, actor, str(query, "document search", 100, false)) });
+    const mayUpload = chatDocumentUploadsEnabled() && staffFeatureAllowed(actor,"files","upload") &&
+      staffFeatureAllowed(actor,"documents","upload") && staffFeatureAllowed(actor,staffChannelFeature(target.kind),"create") &&
+      Boolean((await documentMask(tx, actor, await documentContext(tx, actor))) & permissionBit("upload"));
+    return json({ documents: await attachableDocuments(tx, actor, str(query, "document search", 100, false)), mayUpload });
   });
 }
 
-export async function messagesFor(db:Db,actor:Actor,target:string,query:string,before:string,pinned=false){
+export async function uploadMessageDocument(db: Db, actor: Actor, request: Request) {
+  requireStaffFeature(actor,"files","upload");
+  requireStaffFeature(actor,"documents","upload");
+  return uploadMessageDocumentFile(db, actor, request, async (tx, conversation) => {
+    const target = await staffConversationAccess(tx, actor, conversation);
+    if (target.kind === "External") return fail(403, "Document attachments are for internal conversations.");
+    requireChatFeature(actor,target.kind,"create");
+    if (target.kind === "Direct") await requireDirectPeer(tx, actor, target.id);
+  });
+}
+
+export async function messagesFor(db:Db,actor:Actor,target:string,query:string,before:string,pinned=false,thread="",focus=""){
   const q=str(query,"search",100,false);
   const cursor=str(before,"history cursor",150,false);
+  const focusId=str(focus,"message",80,false);
   return db.transaction(async tx=>{
     const policy=await communicationPolicy(tx,actor);
-    await channel(tx,actor,target,policy);
+    const conversation=await channel(tx,actor,target,policy);
     const cutoff=retentionCutoff(policy.message_retention_days);
-    const attachments = messageDocumentsEnabled() && actor.role !== "guest";
+    const threadId=await chatThreadControl(tx,actor,target,str(thread,"thread",80,false),cutoff);
+    if(threadId&&!await one(tx,`SELECT root.id FROM messages root WHERE root.id=? AND root.conversation_id=? AND (${staffChatAnnouncementVisibility(actor,"root")})`,threadId,target))
+      return fail(404,"This thread is unavailable.");
+    const attachments = messageDocumentsEnabled() && actor.role !== "guest" && staffFeatureAllowed(actor,"files") && staffFeatureAllowed(actor,"documents");
     const rows=await all<{id:string;created_at:string;document_id:string|null}>(tx,`SELECT m.id,m.body,m.sender_id,m.edited_at,m.deleted_at,m.pinned,
       ${attachments ? "CASE WHEN m.deleted_at IS NULL THEN m.document_id END" : "NULL::text"} AS document_id,
       m.created_at,m.forwarded,e.name,quote.body AS reply_body,author.name AS reply_name,
       (SELECT string_agg(r.emoji,' ' ORDER BY r.emoji) FROM message_reactions r WHERE r.message_id=m.id) AS reactions
       FROM messages m JOIN employees e ON e.id=m.sender_id
       LEFT JOIN messages quote ON quote.id=m.reply_to AND quote.conversation_id=m.conversation_id AND quote.deleted_at IS NULL AND quote.created_at>=?
+        AND (${staffChatAnnouncementVisibility(actor,"quote")})
       LEFT JOIN employees author ON author.id=quote.sender_id
-      WHERE m.conversation_id=? AND m.created_at>=?
+      WHERE m.conversation_id=? AND m.created_at>=? AND (${staffChatAnnouncementVisibility(actor,"m")})
       AND (?=0 OR (m.pinned=1 AND m.deleted_at IS NULL))
       AND (?='' OR m.created_at || '/' || m.id < ?)
       AND (?='' OR (m.deleted_at IS NULL AND strpos(lower(m.body),lower(?))>0))
-      ORDER BY m.created_at DESC,m.id DESC LIMIT 51`,cutoff,target,cutoff,pinned?1:0,cursor,cursor,q,q);
+      ${threadId ? `AND (m.id=? OR m.reply_to=? OR EXISTS (SELECT 1 FROM staff_chat_message_metadata meta
+        WHERE meta.org_id=? AND meta.conversation_id=m.conversation_id AND meta.message_id=m.id AND meta.thread_root_id=?))` : ""}
+      ${focusId ? "AND m.id=? AND m.deleted_at IS NULL" : ""}
+      ORDER BY m.created_at DESC,m.id DESC LIMIT 51`,cutoff,target,cutoff,pinned?1:0,cursor,cursor,q,q,
+    ...(threadId?[threadId,threadId,actor.org_id,threadId]:[]),...(focusId?[focusId]:[]));
     const members=await all(tx,`SELECT e.id,e.name,e.role,m.last_read_at,u.name AS department FROM conversation_members m JOIN employees e ON e.id=m.employee_id
       LEFT JOIN units u ON u.id=e.department_id AND u.org_id=e.org_id AND u.kind='Department' WHERE m.conversation_id=? AND e.status='Active' AND e.employment_status<>'Ended' ORDER BY e.name`,target);
     const page=rows.slice(0,50), last=page.at(-1);
@@ -124,20 +185,28 @@ export async function messagesFor(db:Db,actor:Actor,target:string,query:string,b
       const name = document ? names.get(document) : null;
       return { ...row, attachment_id: name ? document : null, attachment_name: name ?? null, attachment_unavailable: document && !name ? 1 : 0 };
     });
-    return json({rows:visible,members,next:rows.length>50&&last?`${last.created_at}/${last.id}`:null});
+    if(focusId&&!visible.length)return fail(404,"Message unavailable.");
+    const [expanded,settings,receipts]=await Promise.all([
+      chatThreadExtras(tx,actor,target,visible,cutoff),chatThreadSettings(tx,actor,conversation),
+      readStaffChatReceipts(tx,actor,target,visible.map(row=>row.id)),
+    ]);
+    return json({rows:expanded,members,receipts,...settings,next:rows.length>50&&last?`${last.created_at}/${last.id}`:null});
   });
 }
 export async function messageViews(db:Db,actor:Actor) {
-  const policy=await communicationPolicy(db,actor),filter=activeChannels(actor,policy);
+  const policy=await communicationPolicy(db,actor),filter=staffConversationPredicate(actor,policy),projectScope=projectConversationScope(actor);
+  const realtimeEnabled=staffChatRealtimeEnabled()&&actor.role!=="guest";
+  const announcementVisibility=staffChatAnnouncementVisibility(actor,"msg");
   const rows=await all(db,`SELECT c.id,CASE WHEN c.kind='Direct' THEN COALESCE((SELECT e.name FROM conversation_members n JOIN employees e ON e.id=n.employee_id WHERE n.conversation_id=c.id AND n.employee_id<>? LIMIT 1),c.title)
       ELSE c.title END AS title,c.kind,c.created_by,c.closes_at,m.archived,
-      (SELECT MAX(msg.created_at) FROM messages msg WHERE msg.conversation_id=c.id AND msg.created_at>=?) AS last_message_at,
+      (SELECT MAX(msg.created_at) FROM messages msg WHERE msg.conversation_id=c.id AND msg.created_at>=? AND (${announcementVisibility})) AS last_message_at,
       (SELECT CASE WHEN msg.deleted_at IS NULL THEN COALESCE(NULLIF(left(msg.body,90),''),'Shared a document') ELSE 'Message removed' END
-        FROM messages msg WHERE msg.conversation_id=c.id AND msg.created_at>=?
+        FROM messages msg WHERE msg.conversation_id=c.id AND msg.created_at>=? AND (${announcementVisibility})
         ORDER BY msg.created_at DESC,msg.id DESC LIMIT 1) AS preview,
-      (SELECT count(*)::int FROM messages msg WHERE msg.conversation_id=c.id AND msg.sender_id<>? AND msg.deleted_at IS NULL AND msg.created_at>=? AND (m.last_read_at IS NULL OR msg.created_at>m.last_read_at)) AS unread
+      (SELECT count(*)::int FROM messages msg WHERE msg.conversation_id=c.id AND msg.sender_id<>? AND msg.deleted_at IS NULL AND msg.created_at>=? AND (m.last_read_at IS NULL OR msg.created_at>m.last_read_at) AND (${announcementVisibility})
+       ${realtimeEnabled?`AND NOT EXISTS (SELECT 1 FROM staff_chat_message_receipts r WHERE r.org_id=c.org_id AND r.message_id=msg.id AND r.employee_id=m.employee_id AND r.read_at IS NOT NULL)`:""}) AS unread
       FROM conversations c JOIN conversation_members m ON m.conversation_id=c.id WHERE c.org_id=? AND m.employee_id=? AND ${filter.sql}
-      ORDER BY COALESCE((SELECT MAX(msg.created_at) FROM messages msg WHERE msg.conversation_id=c.id),c.created_at) DESC,c.id`,
+      ORDER BY COALESCE((SELECT MAX(msg.created_at) FROM messages msg WHERE msg.conversation_id=c.id AND (${announcementVisibility})),c.created_at) DESC,c.id`,
       actor.id,retentionCutoff(policy.message_retention_days),retentionCutoff(policy.message_retention_days),actor.id,retentionCutoff(policy.message_retention_days),actor.org_id,actor.id,...filter.args);
   const staff=await (communicationGovernanceEnabled()?communicationGroupPeople(db,actor):teamOptions(db,actor));
   if (communicationAdmin(actor)&&policy.external_messaging) {
@@ -146,14 +215,19 @@ export async function messageViews(db:Db,actor:Actor) {
   const removedGroups=actor.role==="guest"?[]:await all(db,`SELECT id,title,kind FROM conversations
     WHERE org_id=? AND kind<>'Direct' AND status='Removed' AND (?=1 OR created_by=?)
     ORDER BY title,id LIMIT 100`,actor.org_id,canSuper(actor)?1:0,actor.id);
-  return json({rows,staff,removedGroups,communicationGovernanceEnabled:communicationGovernanceEnabled(),
-    communicationOversight:Object.values(communicationAccess(actor)).some(Boolean),messageDocumentsEnabled:messageDocumentsEnabled()&&actor.role!=="guest",
-    groups:canCreateGroups(actor,policy)?conversationKinds.filter(kind=>kind!=="Direct"
+  return json({rows,staff,removedGroups,realtimeEnabled,directEnabled:staffFeatureAllowed(actor,"direct","create"),
+    ...await chatListExtras(db,actor,rows.map(row=>String(row.id))),communicationGovernanceEnabled:communicationGovernanceEnabled(),
+    communicationOversight:Object.values(communicationAccess(actor)).some(Boolean),messageDocumentsEnabled:messageDocumentsEnabled()&&actor.role!=="guest"&&staffFeatureAllowed(actor,"files")&&staffFeatureAllowed(actor,"documents"),
+    projectChannelSync:projectChannelSyncEnabled(),
+    groups:canCreateGroups(actor,policy)?conversationKinds.filter(kind=>kind!=="Direct"&&staffFeatureAllowed(actor,staffChannelFeature(kind),"create")
       && ((kind!=="Company"&&kind!=="External")||communicationAdmin(actor))
       && (kind!=="Private"||canManage(actor))
       && (kind!=="External"||policy.external_messaging)) : [],
-    departments:canCreateGroups(actor,policy)?await all(db,`SELECT id,name FROM units WHERE org_id=? AND kind='Department' AND (?=1 OR id=?) ORDER BY name`,actor.org_id,canSuper(actor)?1:0,actor.department_id):[],
-    projects:canCreateGroups(actor,policy)?await all(db,`SELECT id,name FROM projects WHERE org_id=? AND (?=1 OR owner_id=? OR department_id=?) ORDER BY name`,actor.org_id,canSuper(actor)?1:0,actor.id,actor.department_id):[],
+    departments:canCreateGroups(actor,policy)?await all(db,`SELECT u.id,u.name FROM units u WHERE u.org_id=? AND u.kind='Department'
+      AND (?=1 OR u.id=? ${communicationGovernanceEnabled() ? "OR EXISTS (SELECT 1 FROM staff_unit_memberships r WHERE r.org_id=u.org_id AND r.unit_id=u.id AND r.employee_id=?)" : ""}) ORDER BY u.name`,
+      actor.org_id,canSuper(actor)?1:0,actor.department_id,...(communicationGovernanceEnabled()?[actor.id]:[])):[],
+    projects:canCreateGroups(actor,policy)?await all(db,`SELECT p.id,p.name FROM projects p JOIN employees owner ON owner.id=p.owner_id AND owner.org_id=p.org_id
+      WHERE p.org_id=? AND (${projectScope.sql}) ORDER BY p.name`,actor.org_id,...projectScope.args):[],
     canForwardMessages:canForwardMessages(actor,policy),memberManagement:policy.member_management,messageChanges:policy.message_changes,
     communicationPolicy:canSuper(actor)?policy:undefined,
     pendingGroups:communicationAdmin(actor)?await all(db,`SELECT c.id,c.title,c.kind,e.name,c.created_at FROM conversations c JOIN employees e ON e.id=c.created_by
@@ -167,6 +241,15 @@ async function eligibleParticipant(db:Db,actor:Actor,target:string,scope:Channel
       AND (?=1 OR role='guest' OR department_id=? OR manager_id=? OR id=?)`,target,actor.org_id,canSuper(actor)?1:0,actor.department_id,actor.id,actor.id);
     if(!employee) return fail(404,"Participant is unavailable.");
     return employee;
+  }
+  if (scope.project_id && projectLifecycleEnabled()) {
+    const person = await one<Actor>(db, `SELECT * FROM employees WHERE id=? AND org_id=? AND role<>'guest'
+      AND status='Active' AND employment_status<>'Ended'`,target,actor.org_id);
+    if (!person) return fail(404,"Participant is unavailable.");
+    const resolved = await staffActorWithAccess(db,person),read = projectConversationScope(resolved);
+    if (!await one(db,`SELECT p.id FROM projects p JOIN employees owner ON owner.id=p.owner_id AND owner.org_id=p.org_id
+      WHERE p.org_id=? AND p.id=? AND (${read.sql})`,actor.org_id,scope.project_id,...read.args)) return fail(403,"That participant is outside the project.");
+    return resolved;
   }
   const managed = communicationGovernanceEnabled();
   const person=await (managed ? eligibleGroupPeer(db,actor,target) : colleague(db,actor,target));
@@ -182,12 +265,26 @@ async function eligibleParticipant(db:Db,actor:Actor,target:string,scope:Channel
 export async function messageAction(db:Db,actor:Actor,action:string,data:Record<string,unknown>){
   const limit=action==="send"||action==="forward"?40:120;
   await throttle(db,`messages:${actor.id}:${limit}`,limit,60_000);
-  return db.transaction(tx=>mutateMessages(tx,actor,action,data));
+  return db.transaction(async tx=>{
+    const result=await mutateMessages(tx,actor,action,data);
+    if(!staffChatRealtimeEnabled())return result;
+    const membership=["create","member","review","remove-group","restore-group","chat-leave","chat-join","chat-moderator"].includes(action);
+    const changed=["send","forward","edit","delete","reaction","pin","chat-metadata"].includes(action);
+    if(!result.ok||action==="send"&&result.status===200||!membership&&!changed)return result;
+    const target=action==="create"?(await result.clone().json()).id:action==="forward"?data.destination:data.conversation;
+    if(typeof target==="string")await emitStaffChatEvent(tx,actor.org_id,target,membership?"membership":"conversation");
+    return result;
+  });
 }
 async function mutateMessages(db:Db,actor:Actor,action:string,data:Record<string,unknown>){
   const policy = await communicationPolicy(db,actor);
+  const extended=await staffChatExtraAction(db,actor,action,data,policy,target=>channel(db,actor,target,policy));
+  if(extended)return extended;
   if (communicationGovernanceEnabled()) {
-    if(action==="check-direct") return checkDirect(db,actor,data);
+    if(action==="check-direct") {
+      requireStaffFeature(actor,"direct","create");
+      return checkDirect(db,actor,data);
+    }
     if(action==="people") return communicationPeople(db,actor,data);
     if(action==="oversight") return communicationOversight(db,actor,data,retentionCutoff(policy.message_retention_days));
     if(action==="oversight-content") return communicationContent(db,actor,data,retentionCutoff(policy.message_retention_days));
@@ -232,6 +329,7 @@ async function mutateMessages(db:Db,actor:Actor,action:string,data:Record<string
   if(action==="create"){
     requireStaff(actor);
     const kind=pick(data.kind,conversationKinds,"conversation type");
+    requireChatFeature(actor,kind,"create");
     if(kind!=="Direct"&&!canCreateGroups(actor,policy)) return fail(403,"You do not have permission to create groups.");
     if((kind==="Company"||kind==="External")&&!communicationAdmin(actor)) return fail(403,"This group requires administrator access.");
     if(kind==="Private"&&!canManage(actor)) return fail(403,"Management access is required for this group.");
@@ -239,7 +337,7 @@ async function mutateMessages(db:Db,actor:Actor,action:string,data:Record<string
     const selection=kind==="Direct"&&typeof data.members==="string"?[data.members]:data.members;
     const participants=memberIds(selection).filter((member)=>member!==actor.id);
     if(kind==="Direct"&&participants.length!==1) return fail(400,"Choose one teammate for a direct message.");
-    if(!participants.length) return fail(400,"Choose at least one teammate.");
+    if(!participants.length && (kind!=="Project" || !projectChannelSyncEnabled())) return fail(400,"Choose at least one teammate.");
     const department=kind==="Department"?str(data.department,"department",80):null;
     const project=kind==="Project"?str(data.project,"project",80):null;
     const market=kind==="Country"?country(data.country):null;
@@ -248,7 +346,14 @@ async function mutateMessages(db:Db,actor:Actor,action:string,data:Record<string
     if(department&&((!canSuper(actor)&&actor.department_id!==department
       &&(!communicationGovernanceEnabled()||!await inCommunicationDepartment(db,actor,department)))
       ||!await one(db,"SELECT id FROM units WHERE id=? AND org_id=? AND kind='Department'",department,actor.org_id))) return fail(403,"Choose a department you can manage.");
-    if(project&&!await one(db,"SELECT id FROM projects WHERE id=? AND org_id=? AND (?=1 OR owner_id=? OR department_id=?)",project,actor.org_id,canSuper(actor)?1:0,actor.id,actor.department_id)) return fail(403,"Choose a project within your scope.");
+    if (project) {
+      const permitted = projectConversationScope(actor);
+      if (!await one(db,`SELECT p.id FROM projects p JOIN employees owner ON owner.id=p.owner_id AND owner.org_id=p.org_id
+        WHERE p.id=? AND p.org_id=? AND (${permitted.sql}) FOR UPDATE OF p`,project,actor.org_id,...permitted.args)) return fail(403,"Choose a project within your scope.");
+      if (!participants.length && !await one(db,`SELECT a.id FROM project_assignments a JOIN employees e ON e.id=a.employee_id AND e.org_id=a.org_id
+        WHERE a.org_id=? AND a.project_id=? AND a.unassigned_at IS NULL AND a.employee_id<>? AND e.role<>'guest'
+          AND e.status='Active' AND e.employment_status<>'Ended' LIMIT 1`,actor.org_id,project,actor.id)) return fail(400,"Assign employees to the project or select a teammate.");
+    }
     if(market&&!canSuper(actor)&&actor.country!==market) return fail(403,"Choose your assigned country.");
     const scope={kind,department_id:department,project_id:project,country:market,closes_at:closes};
     let crossDepartment = false;
@@ -278,6 +383,7 @@ async function mutateMessages(db:Db,actor:Actor,action:string,data:Record<string
       ...(crossDepartment ? [audit(db,actor,"Cross-department conversation confirmed","conversation",target)] : []),
       ...[actor.id,...participants].map(employee=>audit(db,actor,"Conversation participant invited","conversation membership",`${target}/${employee}`)),
     ]);
+    if (project) await syncProjectConversationMembers(db, actor.org_id, project, target);
     if (status==="Active") await notifyConversation(db,actor,target,crossDepartment?"New cross-department conversation":"You were added to a conversation");
     else await run(db,`INSERT INTO notifications (id,employee_id,title,body,href)
       SELECT ? || id,id,'Group request awaiting review','Review the request in Messages.','/staff/messages'
@@ -289,43 +395,69 @@ async function mutateMessages(db:Db,actor:Actor,action:string,data:Record<string
   }
   const target=str(data.conversation,"conversation",80);
   const conversation=await channel(db,actor,target,policy);
+  requireChatFeature(actor,conversation.kind,workspaceAction(action));
   if(action==="forward"){
     if(!canForwardMessages(actor,policy)||conversation.kind==="External") return fail(403,"Forwarding is available only in permitted internal conversations.");
     const destination = str(data.destination,"destination conversation",80);
     if(destination===target) return fail(400,"Choose a different conversation.");
     const sourceId = str(data.id,"message",80);
     const receiving = await channel(db,actor,destination,policy);
+    requireChatFeature(actor,receiving.kind,"create");
     if(receiving.kind==="External") return fail(403,"Messages cannot be forwarded into guest conversations.");
-    if(receiving.kind==="Direct") await requireDirectPeer(db,actor,destination);
+    if(receiving.kind==="Direct") {await requireDirectPeer(db,actor,destination);await chatRestrictionsBlock(db,actor,receiving);}
     await db.transaction(async (tx) => {
       const enabled = messageDocumentsEnabled();
-      const source = await one<{ body: string; document_id: string | null }>(tx, `SELECT body,
-        ${enabled ? "document_id" : "NULL::text AS document_id"} FROM messages
-        WHERE id=? AND conversation_id=? AND deleted_at IS NULL AND created_at>=? FOR SHARE`,
+      const classified = process.env.WALSHKEN_STAFF_CHAT_EXTRAS_ENABLED === "1";
+      const source = await one<{body:string;document_id:string|null;announcement:boolean;priority:boolean;format:string|null}>(tx,`SELECT source.body,
+        ${enabled ? "source.document_id" : "NULL::text AS document_id"},
+        ${classified ? "meta.announcement,meta.priority,meta.format" : "false AS announcement,false AS priority,NULL::text AS format"}
+        FROM messages source ${classified ? "LEFT JOIN staff_chat_message_metadata meta ON meta.conversation_id=source.conversation_id AND meta.message_id=source.id" : ""}
+        WHERE source.id=? AND source.conversation_id=? AND source.deleted_at IS NULL AND source.created_at>=? AND (${staffChatAnnouncementVisibility(actor,"source")}) FOR SHARE OF source`,
         sourceId,target,retentionCutoff(policy.message_retention_days));
       if(!source || (!enabled && !source.body)) return fail(404,"Message or receiving conversation is unavailable.");
-      if (source.document_id) await shareMessageDocument(tx, actor, destination, receiving.kind, source.document_id);
+      if (source.document_id) {
+        requireStaffFeature(actor,"files","upload");
+        await shareMessageDocument(tx, actor, destination, receiving.kind, source.document_id);
+      }
+      const forwarded = id();
       if (enabled) {
         await run(tx,"INSERT INTO messages (id,conversation_id,sender_id,body,forwarded,document_id) VALUES (?,?,?,?,1,?)",
-          id(),destination,actor.id,source.body,source.document_id);
+          forwarded,destination,actor.id,source.body,source.document_id);
       } else {
         await run(tx,"INSERT INTO messages (id,conversation_id,sender_id,body,forwarded) VALUES (?,?,?,?,1)",
-          id(),destination,actor.id,source.body);
+          forwarded,destination,actor.id,source.body);
       }
+      await saveChatSendExtras(tx,actor,receiving,forwarded,{announcement:source.announcement,priority:source.priority,format:source.format});
       await audit(tx,actor,"Message forwarded","conversation",destination).run();
-      await notifyConversation(tx,actor,destination,"New message");
+      await notifyConversation(tx,actor,destination,source.announcement?"New channel announcement":"New message",[],source.priority===true);
     });
     return json({ok:true,message:"Message forwarded."},201);
   }
   if(action==="send"){
-    if(conversation.kind==="Direct") await requireDirectPeer(db,actor,target);
+    if(conversation.kind==="Direct") {await requireDirectPeer(db,actor,target);await chatRestrictionsBlock(db,actor,conversation);}
     const reply=str(data.reply,"reply",80,false);
-    if(reply&&!await one(db,"SELECT id FROM messages WHERE id=? AND conversation_id=? AND deleted_at IS NULL AND created_at>=?",reply,target,retentionCutoff(policy.message_retention_days))) return fail(400,"The message you are replying to is unavailable.");
+    const root=str(data.thread,"thread",80,false);
+    const references=[...new Set([reply,root].filter(Boolean))];
+    if(references.length){
+      const matched=await all(db,`SELECT source.id FROM messages source WHERE source.id=ANY(?::text[]) AND source.conversation_id=?
+        AND source.deleted_at IS NULL AND source.created_at>=? AND (${staffChatAnnouncementVisibility(actor,"source")})`,references,target,retentionCutoff(policy.message_retention_days));
+      if(matched.length!==references.length)return fail(400,"The message you are replying to is unavailable.");
+    }
     const mention = str(data.mention,"mention",80,false);
     const selected=memberIds(data.mentions??[],20);
     if(mention&&!selected.includes(mention))selected.push(mention);
     const document = str(data.document,"document",80,false);
-    const message=id(),body=str(data.body,"message",4000,!document);
+    if(document)requireStaffFeature(actor,"files","upload");
+    const body=str(data.body,"message",4000,!document);
+    const groupMention=data.groupMention===true;
+    if(groupMention){
+      if(!/(?:^|\s)@channel(?:$|[^\p{L}\p{N}_])/u.test(body)||!await staffChatCanModerate(db,actor,conversation))
+        return fail(403,"Only a channel moderator can mention its participants.");
+      requireChatFeature(actor,conversation.kind,"manage");
+    }
+    const request=await claimStaffChatRequest(db,actor,target,id(),data);
+    const message=request.id;
+    if(request.reused)return json({ok:true,id:message,reused:true});
     await db.transaction(async (tx) => {
       const membership = await one(tx,"SELECT id FROM conversation_members WHERE conversation_id=? AND employee_id=? FOR KEY SHARE",target,actor.id);
       if (!membership) return fail(404,"Conversation not found.");
@@ -339,13 +471,16 @@ async function mutateMessages(db:Db,actor:Actor,action:string,data:Record<string
         await notify(tx,person,"Mentioned in a conversation",`${actor.name} mentioned you.`,`/staff/messages?conversation=${target}`).run();
       }
       if (document) {
-        await shareMessageDocument(tx, actor, target, conversation.kind, document);
+        await shareMessageDocument(tx, actor, target, conversation.kind, document, message);
         await run(tx,"INSERT INTO messages (id,conversation_id,sender_id,body,reply_to,document_id) VALUES (?,?,?,?,?,?)",
           message,target,actor.id,text,reply||null,document);
       } else {
         await run(tx,"INSERT INTO messages (id,conversation_id,sender_id,body,reply_to) VALUES (?,?,?,?,?)",message,target,actor.id,text,reply||null);
       }
-      await notifyConversation(tx,actor,target,"New message",selected);
+      await saveChatSendExtras(tx,actor,conversation,message,data,retentionCutoff(policy.message_retention_days));
+      if(groupMention)await audit(tx,actor,"Channel participants mentioned","conversation",target).run();
+      const notification=groupMention?"Mentioned in a channel":data.announcement===true?"New channel announcement":"New message";
+      await notifyConversation(tx,actor,target,notification,selected,groupMention||data.priority===true);
     });
     return json({ok:true,id:message},201);
   }
@@ -354,6 +489,11 @@ async function mutateMessages(db:Db,actor:Actor,action:string,data:Record<string
       const through=str(data.through,"message read",80);
       const message=await one<{created_at:string}>(db,"SELECT created_at FROM messages WHERE id=? AND conversation_id=? AND created_at>=?",through,target,retentionCutoff(policy.message_retention_days));
       if(!message) return fail(404,"Message not found.");
+      if(staffChatRealtimeEnabled()&&actor.role!=="guest"){
+        const result=await writeStaffChatReceipts(db,actor,target,[through],[through],retentionCutoff(policy.message_retention_days));
+        if(result.count)await emitStaffChatEvent(db,actor.org_id,target);
+        return json({ok:true});
+      }
       await run(db,`UPDATE conversation_members SET last_read_at=?
         WHERE conversation_id=? AND employee_id=? AND (last_read_at IS NULL OR last_read_at<?)`,message.created_at,target,actor.id,message.created_at);
     }
@@ -361,11 +501,15 @@ async function mutateMessages(db:Db,actor:Actor,action:string,data:Record<string
     return json({ok:true});
   }
   if(action==="member"){
-    if(conversation.kind==="Direct"||(!communicationAdmin(actor)&&conversation.kind==="External")||!canManageGroupMembers(actor,conversation.created_by,policy)) return fail(403,"You cannot manage this conversation.");
+    if(conversation.kind==="Direct"||(!communicationAdmin(actor)&&conversation.kind==="External")||!canManageGroupMembers(actor,conversation.created_by,policy)&&
+      !(policy.member_management!=="Super Admin"&&await staffChatCanModerate(db,actor,conversation))) return fail(403,"You cannot manage this conversation.");
     const employee=str(data.employee,"employee",80);
     if(employee===conversation.created_by) return fail(400,"The conversation owner must remain a member.");
     const operation=pick(data.operation,["add","remove"],"membership action");
     if(operation==="remove"){
+      if(projectChannelSyncEnabled()&&conversation.kind==="Project"&&await one(db,`SELECT 1 FROM conversation_members
+        WHERE conversation_id=? AND employee_id=? AND project_managed`,target,employee))
+        return fail(409,"Change this employee’s project assignment to remove their project channel access.");
       const removed=await run(db,"DELETE FROM conversation_members WHERE conversation_id=? AND employee_id=?",target,employee);
       if(removed.count) await audit(db,actor,"Channel member removed","conversation membership",`${target}/${employee}`).run();
     }else {
@@ -379,7 +523,8 @@ async function mutateMessages(db:Db,actor:Actor,action:string,data:Record<string
     return json({ok:true,message:"Channel membership updated."});
   }
   const message=str(data.id,"message",80);
-  const row=await one<{sender_id:string}>(db,"SELECT sender_id FROM messages WHERE id=? AND conversation_id=? AND deleted_at IS NULL AND created_at>=?",message,target,retentionCutoff(policy.message_retention_days));
+  const row=await one<{sender_id:string}>(db,`SELECT sender_id FROM messages source WHERE id=? AND conversation_id=? AND deleted_at IS NULL AND created_at>=?
+    AND (${staffChatAnnouncementVisibility(actor,"source")})`,message,target,retentionCutoff(policy.message_retention_days));
   if(!row) return fail(404,"Message not found.");
   if(action==="reaction"){
     const emoji=pick(data.emoji,messageReactions,"reaction");
@@ -389,7 +534,7 @@ async function mutateMessages(db:Db,actor:Actor,action:string,data:Record<string
     return json({ok:true});
   }
   if(action==="pin"){
-    if(conversation.created_by!==actor.id&&!communicationAdmin(actor)) return fail(403,"Only the conversation owner or an administrator can pin messages.");
+    if(conversation.created_by!==actor.id&&!communicationAdmin(actor)&&!await staffChatCanModerate(db,actor,conversation)) return fail(403,"Only a conversation owner, moderator or administrator can pin messages.");
     await run(db,"UPDATE messages SET pinned=? WHERE id=?",data.pinned==="1"?1:0,message);
     return json({ok:true});
   }
@@ -400,6 +545,14 @@ async function mutateMessages(db:Db,actor:Actor,action:string,data:Record<string
     await audit(db,actor,"Message edited","message",message).run();
   }
   else if(action==="delete") {
+    if(process.env.WALSHKEN_EMPLOYMENT_ENGINE_ENABLED==="1"){
+      await one(db,"SELECT id FROM organizations WHERE id=? FOR SHARE",actor.org_id);
+      if(await one(db,`SELECT h.id FROM staff_legal_holds h WHERE h.org_id=?
+        AND (h.scope_type='organization' OR (h.scope_type='conversation' AND h.target_id=?)
+          OR (h.scope_type='employee' AND h.target_id=?))
+        AND NOT EXISTS(SELECT 1 FROM staff_legal_hold_releases r WHERE r.hold_id=h.id) LIMIT 1`,actor.org_id,target,row.sender_id))
+        return fail(409,"This message must be preserved under an active legal hold.");
+    }
     await run(db,"UPDATE messages SET body='',deleted_at=?,pinned=0 WHERE id=?",now(),message);
     await audit(db,actor,"Message removed","message",message).run();
   }
@@ -407,12 +560,14 @@ async function mutateMessages(db:Db,actor:Actor,action:string,data:Record<string
   return json({ok:true});
 }
 
-async function notifyConversation(db:Db,actor:Actor,target:string,title:string,excluded:string|string[]=actor.id) {
+async function notifyConversation(db:Db,actor:Actor,target:string,title:string,excluded:string|string[]=actor.id,force=false) {
   const exclusions=[actor.id,...(Array.isArray(excluded)?excluded:[excluded])];
+  const honorMute=!force&&process.env.WALSHKEN_STAFF_CHAT_EXTRAS_ENABLED==="1";
   await run(db,`INSERT INTO notifications (id,employee_id,title,body,href)
     SELECT ? || m.id,e.id,?,'Open Messages to view the conversation.',?
     FROM conversation_members m JOIN employees e ON e.id=m.employee_id
-    WHERE m.conversation_id=? AND e.org_id=? AND e.id NOT IN (${exclusions.map(()=>"?").join(",")}) AND e.status='Active' AND e.employment_status<>'Ended'`,
+    WHERE m.conversation_id=? AND e.org_id=? AND e.id NOT IN (${exclusions.map(()=>"?").join(",")}) AND e.status='Active' AND e.employment_status<>'Ended'
+     ${honorMute?`AND NOT EXISTS (SELECT 1 FROM staff_chat_member_preferences pref WHERE pref.org_id=e.org_id AND pref.employee_id=e.id AND pref.conversation_id=m.conversation_id AND pref.muted)`:""}`,
     id(),title,`/staff/messages?conversation=${target}`,target,actor.org_id,...exclusions);
 }
 

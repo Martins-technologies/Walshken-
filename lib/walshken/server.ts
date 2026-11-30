@@ -4,19 +4,23 @@ import { databaseAtCapacity, workspaceDatabase, type Db } from "./database";
 export type { Db } from "./database";
 import type { SiteCatalog } from "./public-catalog";
 import { countries, divisions, homepage, type Role } from "./catalog";
+import { protectedStaffRole, staffIdentityEnabled } from "./staff-identity-policy";
 
 export class AppError extends Error {
   constructor(public status: number, message: string) { super(message); }
 }
 export type Row = Record<string, string | number | null>;
 export type Actor = {
-  id: string; org_id: string; auth_id: string | null; email: string; name: string; role: Role; status: string;
+  id: string; org_id: string; auth_id: string | null; email: string | null; login_username?: string | null; name: string; role: Role; status: string;
   employee_no: string; department_id: string | null; division_id: string | null; manager_id: string | null;
   office_id: string | null; country: string; jurisdiction: string; time_zone: string; break_policy: string; employment_status?: string; mfa_enabled?: number; permissions?: StaffPermission[]; payrollAction?: import("./staff-permissions").StaffAction; staffAction?: import("./staff-permissions").StaffAction;
+  workspaceRules?: import("./workspace-features").FeatureRule[];
+  customRoleId?:string; customRoleName?:string; customRoleInactive?:boolean; privateContentPolicy?:boolean;
 };
 export const orgId = "walshken";
-export const staffMfaRequired = () => process.env.WALSHKEN_REQUIRE_STAFF_MFA === "1";
-export const needsStaffMfa = (actor: Actor) => staffMfaRequired() && !actor.mfa_enabled;
+export const staffMfaRequired = (actor: Pick<Actor, "role">) => staffIdentityEnabled()
+  ? protectedStaffRole(actor.role) : process.env.WALSHKEN_REQUIRE_STAFF_MFA === "1";
+export const needsStaffMfa = (actor: Actor) => staffMfaRequired(actor) && !actor.mfa_enabled;
 export const sessionCookie = "walshken_session";
 export const now = () => new Date().toISOString();
 export const id = () => crypto.randomUUID();
@@ -136,16 +140,25 @@ export function sessionSet(request: Request, value: string, maxAge: number, name
 }
 export async function actorFor(db: Db, token: string): Promise<Actor | null> {
   if (!/^[0-9a-f-]{72}$/.test(token)) return null;
-  const actor = await one<Actor>(db, `SELECT e.*, CASE WHEN EXISTS (SELECT 1 FROM staff_mfa m WHERE m.employee_id=e.id AND m.confirmed_at IS NOT NULL)
+  const identity = staffIdentityEnabled();
+  const actor = await one<Actor & { mfa_verified_at?: string | null }>(db, `SELECT e.*${identity ? ",s.mfa_verified_at" : ""}, CASE WHEN EXISTS (SELECT 1 FROM staff_mfa m WHERE m.employee_id=e.id AND m.confirmed_at IS NOT NULL)
       THEN 1 ELSE 0 END AS mfa_enabled
     FROM employees e JOIN sessions s ON s.employee_id=e.id
     WHERE e.status='Active' AND e.employment_status<>'Ended' AND s.id=? AND s.ended_at IS NULL AND s.expires_at>?`, await digest(token), now());
-  if (actor && staffReadinessEnabled() && actor.role !== "super_admin" && actor.role !== "guest") {
+  if (identity && actor && protectedStaffRole(actor.role) && actor.mfa_enabled && !actor.mfa_verified_at) return null;
+  return actor ? staffActorWithAccess(db, actor) : null;
+}
+export async function staffActorWithAccess(db: Db, actor: Actor): Promise<Actor> {
+  if (staffReadinessEnabled() && actor.role !== "super_admin" && actor.role !== "guest") {
     actor.permissions = await all<StaffPermission>(db, `SELECT id,action,scope_type,scope_id,effect
       FROM staff_action_permissions WHERE org_id=? AND
       ((principal_type='employee' AND principal_id=?) OR (principal_type='role' AND principal_id=?))`, actor.org_id, actor.id, actor.role);
   }
-  if(actor&&process.env.WALSHKEN_EMPLOYMENT_ENGINE_ENABLED==='1'&&actor.role!=='guest'){
+  if(process.env.WALSHKEN_WORKSPACE_ROLES_ENABLED==="1"){
+    const {addWorkspaceRoleContext}=await import("./custom-staff-roles");
+    actor=await addWorkspaceRoleContext(db,actor);
+  }
+  if(process.env.WALSHKEN_EMPLOYMENT_ENGINE_ENABLED==='1'&&actor.role!=='guest'){
     const {employmentPersonOn}=await import('./employment-engine');
     const day=new Intl.DateTimeFormat('en-CA',{timeZone:actor.time_zone,year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
     return employmentPersonOn(db,actor,day);
@@ -155,18 +168,30 @@ export async function actorFor(db: Db, token: string): Promise<Actor | null> {
 export async function currentActor(db: Db, request: Request) {
   return actorFor(db, cookieValue(request.headers.get("cookie")));
 }
-export async function issueSession(request: Request, db: Db, actor: Actor, passwordHash: string, verify?: (tx: Db) => Promise<void>) {
+export async function issueSession(request: Request, db: Db, actor: Actor, passwordHash: string, verify?: (tx: Db) => Promise<boolean>) {
   const token = id() + id();
   const tokenHash = await digest(token);
   const started = now();
   const expiry = new Date(Date.now() + 12 * 60 * 60 * 1000).toISOString();
   await db.transaction(async (tx) => {
-    const credential = await one<{ password_hash: string }>(tx, "SELECT password_hash FROM credentials WHERE employee_id=? FOR UPDATE", actor.id);
-    if (credential?.password_hash !== passwordHash) return fail(401, "Sign in with your current password.");
-    if (verify) await verify(tx);
-    await run(tx, "UPDATE employees SET activated_at=COALESCE(activated_at,?), first_login_at=COALESCE(first_login_at,?), last_login_at=? WHERE id=? AND status='Active' AND employment_status<>'Ended' AND email=?", started, started, started, actor.id, actor.email);
-    await run(tx, "INSERT INTO sessions (id,employee_id,expires_at,agent) SELECT ?,id,?,? FROM employees WHERE id=? AND status='Active' AND employment_status<>'Ended' AND email=?",
-      tokenHash, expiry, (request.headers.get("user-agent") ?? "Browser").slice(0, 240), actor.id, actor.email);
+    const identity = staffIdentityEnabled();
+    const credential = await one<{ password_hash: string; temporary_password_expires_at: string | null }>(tx,
+      "SELECT password_hash,to_jsonb(c)->>'temporary_password_expires_at' AS temporary_password_expires_at FROM credentials c WHERE employee_id=? FOR UPDATE", actor.id);
+    if (credential?.password_hash !== passwordHash || credential.temporary_password_expires_at) return fail(401, "Sign in with your current password.");
+    const active = await one<Pick<Actor, "role">>(tx,
+      `SELECT role FROM employees WHERE id=? AND org_id=? AND status='Active' AND employment_status<>'Ended'
+       AND email IS NOT DISTINCT FROM ?${identity ? " AND login_username IS NOT DISTINCT FROM ?" : ""} FOR UPDATE`,
+      actor.id, actor.org_id, actor.email, ...(identity ? [actor.login_username ?? null] : []));
+    if (!active || active.role !== actor.role) return fail(401, "Sign in with your current staff identity.");
+    const verified = verify && (!identity || protectedStaffRole(active.role)) ? await verify(tx) : false;
+    if (identity && protectedStaffRole(active.role) && !verified && await one(tx,
+      "SELECT employee_id FROM staff_mfa WHERE employee_id=? AND confirmed_at IS NOT NULL", actor.id)) {
+      return fail(401, "Enter your authenticator or recovery code.");
+    }
+    await run(tx, "UPDATE employees SET activated_at=COALESCE(activated_at,?), first_login_at=COALESCE(first_login_at,?), last_login_at=? WHERE id=?", started, started, started, actor.id);
+    const agent = (request.headers.get("user-agent") ?? "Browser").slice(0, 240);
+    if (identity) await run(tx, "INSERT INTO sessions (id,employee_id,expires_at,agent,mfa_verified_at) VALUES (?,?,?,?,?)", tokenHash, actor.id, expiry, agent, verified ? started : null);
+    else await run(tx, "INSERT INTO sessions (id,employee_id,expires_at,agent) VALUES (?,?,?,?)", tokenHash, actor.id, expiry, agent);
     await run(tx, "INSERT INTO audit (id,org_id,actor_id,action,entity,target_id) SELECT ?,?,employee_id,'Signed in','session',NULL FROM sessions WHERE id=?", id(), actor.org_id, tokenHash);
   });
   if (!await actorFor(db, token)) return fail(403, "This identity does not have active staff access.");

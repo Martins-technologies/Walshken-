@@ -7,15 +7,21 @@ import { createHmac, randomBytes } from "node:crypto";
 
 const sandbox = mkdtempSync(join(tmpdir(), "walshken-route-test-"));
 const testTeams = process.env.WALSHKEN_TEST_MANAGEMENT_TEAMS === "1";
+const testIdentity = process.env.WALSHKEN_TEST_STAFF_IDENTITY === "1";
 if (process.env.WALSHKEN_TEST_NOTIFICATIONS === "1") {
   mkdirSync(join(sandbox, "drizzle"));
   for (const file of readdirSync("drizzle").filter(name => name.endsWith(".sql"))) copyFileSync(join("drizzle", file), join(sandbox, "drizzle", file));
   writeFileSync(join(sandbox, "drizzle/0010a_notification_stage.sql"), "ALTER TABLE notifications ADD COLUMN release_stage text NOT NULL DEFAULT 'production';");
   copyFileSync("supabase/migrations/20261125075353_notification_email_outbox.sql", join(sandbox, "drizzle/0010b_notification_email.sql"));
+  mkdirSync(join(sandbox,"supabase","migrations"),{recursive:true});
+  for(const migration of ["20261127090000_client_identity.sql","20261201000050_communication_email_delivery.sql"])
+    copyFileSync(join("supabase","migrations",migration),join(sandbox,"supabase","migrations",migration));
 } else symlinkSync(join(process.cwd(), "drizzle"), join(sandbox, "drizzle"), "dir");
-if (testTeams) {
+if (testTeams || testIdentity) {
   mkdirSync(join(sandbox, "supabase", "migrations"), {recursive:true});
-  for (const migration of ["20261124192707_staff_readiness.sql","20261125231710_staff_unit_memberships.sql"])
+  const migrations=testTeams?["20261124192707_staff_readiness.sql","20261125231710_staff_unit_memberships.sql"]:
+    ["20261201110000_custom_staff_roles.sql","20261201110500_staff_username_identity.sql","20261201110501_staff_username_identifier_required.sql"];
+  for (const migration of migrations)
     copyFileSync(join("supabase", "migrations", migration), join(sandbox, "supabase", "migrations", migration));
 }
 process.chdir(sandbox);
@@ -24,6 +30,7 @@ process.env.WALSHKEN_ADMIN_EMAIL="admin@walshken.test";
 process.env.WALSHKEN_SETUP_CODE=randomBytes(27).toString("base64url");
 process.env.WALSHKEN_INTEGRATION_KEY=randomBytes(32).toString("base64");
 process.env.WALSHKEN_REQUIRE_STAFF_MFA="1";
+if (testIdentity) process.env.WALSHKEN_STAFF_IDENTITY_ENABLED="1";
 const origin = "https://test.walshken.test";
 const secret = () => randomBytes(20).toString("base64url");
 const runId = randomBytes(6).toString("hex");
@@ -98,6 +105,12 @@ await request("view/employees",403,admin);
 await request("organization/add",403,admin,{kind:"Department",name:"QA Department"});
 const adminMfa=await enroll(admin);
 await request("mfa/disable",409,admin,{password:admin.password});
+if (testIdentity) {
+  const {workspaceDatabase}=await import("../lib/walshken/database.ts");
+  const {verifyStaffIdentity}=await import("./verify-staff-identity.mjs");
+  await verifyStaffIdentity({request,admin,adminMfa,enroll,db:workspaceDatabase(),secret});
+  process.exit(0);
+}
 await request("organization/add",201,admin,{kind:"Department",name:"QA Department"});
 const { rows: units }=await request("view/departments",200,admin);
 const department=units.find(row=>row.name==="QA Department").id;

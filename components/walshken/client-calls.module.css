@@ -99,3 +99,91 @@
   .settings input:not([type="checkbox"]), .settings select, .audioOutput select { font-size: 16px; }
   .mediaControls button { min-height: 44px; }
 }
+
+.clientCalls {
+  --call-navy: #11243a;
+  --call-ink: #162a40;
+  --call-muted: #566777;
+  --call-line: #e2e7ec;
+  --call-cream: #f8f7f3;
+  --call-brass: #9b794c;
+  row-gap: 17px;
+  padding: clamp(16px, 3vw, 25px);
+  border-color: var(--call-line);
+  border-radius: 1rem;
+  color: var(--call-ink);
+  box-shadow: 0 10px 32px #11243a0a;
+  font-family: var(--font-geist-sans, Geist, Arial, sans-serif);
+}
+
+.clientCalls .header { gap: 12px; padding-block-end: 15px; border-block-end: 1px solid var(--call-line); }
+.headerIntro { display: flex; align-items: center; gap: 13px; min-inline-size: 0; }
+.clientCalls .header h2 { font: 400 clamp(1.48rem, 3vw, 1.83rem)/1.08 Georgia, serif; letter-spacing: -.03em; }
+.clientCalls .header p { margin-block-start: 6px; color: var(--call-muted); font-size: .86rem; }
+.headerIcon, .contactIcon { display: inline-grid; place-items: center; flex: none; inline-size: 44px; block-size: 44px; border: 1px solid #e7decf; border-radius: .7rem; background: var(--call-cream); color: #86663e; }
+.contactIcon { width: 38px; height: 38px; border-radius: .55rem; }
+.clientCalls :global(.btn-outline) { min-block-size: 42px; border-color: var(--call-line); color: var(--call-ink); }
+.clientCalls :global(.btn-outline):hover:not(:disabled) { border-color: #c9ba9e; background: #f5f0e7; }
+.clientCalls .header button[aria-pressed="true"] { border-color: #c7d7ce; background: #f1f7f3; color: #2e5d47; }
+
+.clientCalls .activeCall { border: 1px solid #263d57; border-radius: .82rem; background: var(--call-navy); }
+.clientCalls .activeHeader { gap: 12px; padding: clamp(14px, 2.5vw, 20px); color: #fff; }
+.clientCalls .activeHeader > div:nth-child(2) { min-inline-size: 0; overflow-wrap: anywhere; }
+.clientCalls .activeHeader strong { font-size: 1rem; letter-spacing: -.02em; }
+.clientCalls .activeHeader p { color: #e0c9a9; font-size: .83rem; }
+.clientCalls .callIcon { border: 1px solid #826747; background: #284056; color: #e0c9a9; }
+.clientCalls .activeCall[data-call-status="Ringing"] .callIcon { animation: calls-ringing 2.5s ease-out infinite; }
+.clientCalls .activeCall[data-call-status="Connected"] .callIcon { border-color: #74947f; color: #d9ebdf; }
+.clientCalls .activeHeader :global(.btn-outline) { border-color: #6b7a88; background: transparent; color: #fff; }
+.clientCalls .activeHeader :global(.btn-outline):hover:not(:disabled) { border-color: #d2ba98; background: #294159; }
+.clientCalls .activeHeader :global(.btn-blue) { min-block-size: 42px; border-color: #e2c5a0; background: #e2c5a0; color: #182a40; }
+.clientCalls .activeHeader :global(.btn-blue):hover:not(:disabled) { background: #f1d9bb; }
+.clientCalls .live { min-inline-size: 0; padding: clamp(11px, 2vw, 16px); border-block-start: 1px solid #627285; background: #172b44; }
+.clientCalls .video { min-inline-size: 0; overflow: hidden; border: 1px solid #46596c; border-radius: .55rem; background: #11243a; }
+.clientCalls .audioStage { min-block-size: 105px; }
+.clientCalls .audioStage > span { width: 56px; height: 56px; border-color: #736953; background: #2a4055; color: #ead1ae; }
+.clientCalls .mediaControls { gap: 8px; }
+.clientCalls .mediaControls :global(.btn-outline) { min-block-size: 44px; border-color: #66788b; background: #243a53; color: #fff; }
+.clientCalls .mediaControls :global(.btn-outline):hover:not(:disabled) { color: #11243a; }
+.clientCalls .mediaControls :global(.btn-danger) { min-block-size: 44px; padding-inline: 14px; }
+.clientCalls .audioOutput select { border: 1px solid #afb9c3; border-radius: .4rem; color: var(--call-ink); }
+
+.clientCalls .sectionHeading h3 { font-size: .96rem; letter-spacing: -.02em; }
+.clientCalls .sectionHeading:not(:first-of-type) { padding-block-start: 5px; }
+.clientCalls .contactList { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%, 18rem),1fr)); gap: 8px; }
+.clientCalls .contactList li { display: grid; grid-template-columns: auto minmax(0,1fr); gap: 9px 10px; align-items: center; padding: 11px; border-color: var(--call-line); border-radius: .63rem; }
+.clientCalls .contactName { display: grid; gap: 1px; min-inline-size: 0; }
+.clientCalls .contactKind { color: #705731; font-size: .72rem; }
+.clientCalls .contactName strong { font-size: .9rem; }
+.clientCalls :is(.contactList small,.history small,.history time) { color: var(--call-muted); }
+.clientCalls .contactList .actions { grid-column: 2; }
+.clientCalls .history { gap: 0; border: 1px solid var(--call-line); border-radius: .63rem; }
+.clientCalls .history li { min-block-size: 55px; padding: 9px 11px; border: 0; border-radius: 0; }
+.clientCalls .history li + li { border-block-start: 1px solid var(--call-line); }
+.clientCalls .historyIcon { border: 1px solid #e8e3da; background: var(--call-cream); color: #86663e; }
+.clientCalls .status { align-self: start; justify-self: start; border-radius: 1rem; background: #edf1f3; color: #3d5267; }
+.clientCalls .status[data-status="Connected"] { background: #e7f3ea; color: #285d43; }
+.clientCalls .status:is([data-status="Missed"],[data-status="Declined"],[data-status="Busy"],[data-status="Unavailable"]) { background: #f7eee4; color: #805031; }
+.clientCalls .empty { display: flex; align-items: center; gap: 7px; border-color: var(--call-line); background: var(--call-cream); color: var(--call-muted); }
+.clientCalls .notice { display: flex; align-items: center; gap: 8px; border: 1px solid #e9dfd1; background: var(--call-cream); color: #645335; }
+.clientCalls .notice[data-ended="true"] { border-color: #dbe6dc; background: #f0f6f0; color: #315b47; }
+.clientCalls .error { border: 1px solid #f0d8d9; }
+.clientCalls .error span { display: flex; align-items: center; gap: 8px; }
+.clientCalls .error svg { flex: none; }
+.clientCalls :is(button,select):focus-visible { outline: 2px solid var(--call-brass); outline-offset: 2px; }
+
+@keyframes calls-ringing { from { box-shadow: 0 0 0 0 #e0c9a95e; } to { box-shadow: 0 0 0 9px #e0c9a900; } }
+@media (prefers-reduced-motion: reduce) { .clientCalls .activeCall[data-call-status="Ringing"] .callIcon { animation: none; } }
+
+@media (max-width: 530px) {
+  .clientCalls .activeHeader > button { inline-size: 100%; }
+  .clientCalls .history li { grid-template-columns: 34px minmax(0,1fr) auto; }
+  .clientCalls .history time { grid-column: 2 / -1; }
+  .clientCalls .history li > div { min-inline-size: 0; }
+}
+
+@media (max-width: 365px) {
+  .clientCalls .history .status { grid-row: 2; grid-column: 2 / -1; }
+  .clientCalls .history time { grid-row: 3; }
+  .clientCalls .contactList .actions { grid-column: 1 / -1; }
+}

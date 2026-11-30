@@ -25,12 +25,14 @@ export function databaseAtCapacity(error: unknown) {
 async function connect(pool: Pool) {
   async function acquire() {
     const client = await pool.connect();
-    if (process.env.VERCEL_ENV !== "preview" || process.env.WALSHKEN_CLIENT_PORTAL_ENABLED !== "1") return client;
+    const staffPreview = process.env.WALSHKEN_WORKSPACE_ROLES_ENABLED === "1";
+    const clientPreview = process.env.WALSHKEN_CLIENT_PORTAL_ENABLED === "1";
+    if (process.env.VERCEL_ENV !== "preview" || (!staffPreview && !clientPreview)) return client;
     try {
       const {rows: [scope]} = await client.query("SELECT current_schema() AS schema_name, current_user AS login_name");
-      const expected = process.env.WALSHKEN_CLIENT_PREVIEW_SCHEMA;
+      const expected = staffPreview ? process.env.WALSHKEN_STAFF_PREVIEW_SCHEMA : process.env.WALSHKEN_CLIENT_PREVIEW_SCHEMA;
       if (!expected || scope?.schema_name !== expected || scope?.login_name !== `${expected}_runtime`) {
-        throw new Error("Client Portal Preview is missing an isolated database connection");
+        throw new Error("Walshken Preview is missing an isolated database connection");
       }
       return client;
     } catch (error) {

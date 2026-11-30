@@ -6,9 +6,15 @@ export async function verifyCompletion({db,request,admin,staff,hr,person,adminId
  await db.prepare('DELETE FROM rate_limits',[]).run();
  const record=await person('employee','Disposable employee fixture','DISPOSE-'+runId);
  await request('governance/permission-save',200,admin,{principalType:'employee',principal:hr.id,scopeType:'employee',scopeId:record.id,capability:'privacy.dispose',effect:'allow'});
+ await request('governance/permission-save',200,admin,{principalType:'employee',principal:hr.id,scopeType:'employee',scopeId:staffId,capability:'privacy.dispose',effect:'allow'});
  const stamp='2000-01-02T00:00:00.000Z';
  for(const category of ['Messages','Audit history','Payroll','Payslips','Attendance','Timesheets','Documents','Employee records','Meeting metadata','Leave records']){const policy=randomUUID();await db.prepare('INSERT INTO staff_retention_versions(id,org_id,country,category,classification,retain_days,minimum_days,effective_on,source_url,reason,created_by,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',[policy,'walshken','CA',category,'Synthetic mature-record disposal fixture',0,0,'2000-01-01','https://www.canada.ca/','Synthetic test retention; live financial floors still apply',adminId,stamp]).run();await db.prepare('INSERT INTO staff_retention_reviews(id,version_id,decision,actor_id,reason,created_at) VALUES(?,?,?,?,?,?)',[randomUUID(),policy,'Approved',hr.id,'Independent synthetic retention review',stamp]).run();}
  const conversation=randomUUID(),message=randomUUID();await db.prepare('INSERT INTO conversations(id,org_id,title,kind,created_by,created_at) VALUES(?,?,?,?,?,?)',[conversation,'walshken','Disposal fixture','Group',adminId,stamp]).run();await db.prepare('INSERT INTO messages(id,conversation_id,sender_id,body,created_at) VALUES(?,?,?,?,?)',[message,conversation,record.id,'Private original text that must be irrecoverable',stamp]).run();
+ const insert=(sql,...values)=>db.prepare(sql,values).run();
+ await insert("INSERT INTO staff_chat_message_metadata(org_id,conversation_id,message_id,format) VALUES('walshken',?,?,'formatted')",conversation,message);
+ await insert("INSERT INTO staff_chat_message_receipts(org_id,conversation_id,message_id,employee_id,delivered_at) VALUES('walshken',?,?,?,?)",conversation,message,staffId,stamp);
+ await insert("INSERT INTO staff_chat_send_requests(org_id,employee_id,conversation_id,request_id,request_hash,message_id,created_at) VALUES('walshken',?,?,?,?,?,?)",
+  record.id,conversation,randomUUID(),'0'.repeat(64),message,stamp);
  const spec={employee:record.id,category:'Messages',from:'2000-01-01',through:'2000-12-31',reason:'Synthetic original-content disposal'};
  await call('preview',spec,403,staff);
  const preview=await call('preview',spec);const created=await call('create',{...spec,manifestHash:preview.manifestHash,manifestTime:preview.manifestTime},201);
@@ -17,6 +23,9 @@ export async function verifyCompletion({db,request,admin,staff,hr,person,adminId
  await call('execute',{id:created.id,revision:2,confirmation:'wrong'},409);
  await call('execute',{id:created.id,revision:2,confirmation:'DISPOSE ORIGINALS'});
  const erased=await db.prepare('SELECT body,deleted_at FROM messages WHERE id=?',[message]).first();assert.equal(erased.body,'');assert(erased.deleted_at);
+ for(const table of ['staff_chat_message_metadata','staff_chat_message_receipts','staff_chat_send_requests']){
+  assert.equal(await db.prepare(`SELECT 1 FROM ${table} WHERE message_id=?`,[message]).first(),null);
+ }
  const immutable=await db.prepare('SELECT id FROM staff_source_disposal_items WHERE request_id=?',[created.id]).first();await assert.rejects(()=>db.prepare('DELETE FROM staff_source_disposal_items WHERE id=?',[immutable.id]).run(),/immutable/i);
  const oldAudit=randomUUID();await db.prepare('INSERT INTO audit(id,org_id,actor_id,action,entity,target_id,created_at) VALUES(?,?,?,?,?,?,?)',[oldAudit,'walshken',record.id,'Private original evidence','test',record.id,stamp]).run();
  const auditSpec={...spec,category:'Audit history'};const av=await call('preview',auditSpec);const ar=await call('create',{...auditSpec,manifestHash:av.manifestHash,manifestTime:av.manifestTime},201);await call('review',{id:ar.id,revision:1,decision:'Approved',reason:'Independent mature audit disposal'},200,hr);
@@ -54,9 +63,32 @@ export async function verifyCompletion({db,request,admin,staff,hr,person,adminId
  const pay=randomUUID(),period=randomUUID();await db.prepare('INSERT INTO payroll_periods(id,org_id,release_stage,label,frequency,starts_on,ends_on,pay_date,periods_per_year,status,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',[period,'walshken','preview','Old retained financial fixture','Monthly','2000-01-01','2000-01-31','2000-01-31',12,'Finalized',adminId,stamp,stamp]).run();await db.prepare('INSERT INTO payroll(id,org_id,employee_id,starts_on,ends_on,currency,payable_seconds,gross_cents,status,calculation,created_by,created_at,release_stage,period_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',[pay,'walshken',record.id,'2000-01-01','2000-01-31','CAD',28800,10000,'Finalized','{"private":"Original salary details"}',adminId,stamp,'preview',period]).run();await assert.rejects(()=>db.prepare('DELETE FROM payroll WHERE id=?',[pay]).run(),/immutable/i);await dispose('Payroll');assert.equal(await db.prepare('SELECT id FROM payroll WHERE id=?',[pay]).first(),null);
  const leave=randomUUID();await db.prepare('INSERT INTO leave_requests(id,org_id,employee_id,category,starts_on,ends_on,status,created_at,release_stage) VALUES(?,?,?,?,?,?,?,?,?)',[leave,'walshken',record.id,'Vacation','2000-01-01','2000-01-02','Approved',stamp,'preview']).run();await dispose('Leave records');assert.equal(await db.prepare('SELECT id FROM leave_requests WHERE id=?',[leave]).first(),null);
  const document=randomUUID(),version=randomUUID(),key='source-disposal-test/'+randomUUID();await db.prepare('INSERT INTO doc_entries(id,org_id,owner_id,name,created_at,updated_at) VALUES(?,?,?,?,?,?)',[document,'walshken',record.id,'Synthetic private original.pdf',stamp,stamp]).run();await db.prepare('INSERT INTO doc_versions(id,org_id,document_id,version,filename,mime,bytes,sha256,storage_key,page_count,created_by,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',[version,'walshken',document,1,'test.pdf','application/pdf',100,'0'.repeat(64),key,1,record.id,stamp]).run();await db.prepare('UPDATE doc_entries SET current_version=? WHERE id=?',[version,document]).run();
+ const attachedMessage=randomUUID();
+ await insert("UPDATE doc_entries SET chat_only=1 WHERE id=?",document);
+ await insert("INSERT INTO messages(id,conversation_id,sender_id,body,document_id,created_at) VALUES(?,?,?,?,?,?)",
+  attachedMessage,conversation,record.id,'Retain the surrounding chat text',document,stamp);
+ await insert("INSERT INTO doc_chat_uploads(document_id,org_id,conversation_id,message_id,recipient_ids) VALUES(?,'walshken',?,?,?::text[])",
+  document,conversation,attachedMessage,[staffId]);
+ await insert("INSERT INTO staff_chat_message_metadata(org_id,conversation_id,message_id,format) VALUES('walshken',?,?,'formatted')",conversation,attachedMessage);
  const job=await dispose('Documents');assert.equal(await db.prepare('SELECT id FROM doc_entries WHERE id=?',[document]).first(),null);assert.equal(await db.prepare('SELECT id FROM doc_versions WHERE id=?',[version]).first(),null);assert.equal((await db.prepare('SELECT state FROM staff_source_disposals WHERE id=?',[job]).first()).state,'Cleanup pending');
+ assert.equal(await db.prepare('SELECT document_id FROM doc_chat_uploads WHERE document_id=?',[document]).first(),null);
+ assert.deepEqual(await db.prepare('SELECT body,document_id FROM messages WHERE id=?',[attachedMessage]).first(),{body:'Retain the surrounding chat text',document_id:null});
+ assert.ok(await db.prepare('SELECT message_id FROM staff_chat_message_metadata WHERE message_id=?',[attachedMessage]).first());
  const transport=globalThis.fetch;let reject=true,deletions=0;globalThis.fetch=async(input,options)=>{const req=input instanceof Request?input:new Request(input,options);assert.equal(req.method,'DELETE');assert(req.url.includes(key));if(reject)return new Response('<Error><Code>AccessDenied</Code></Error>',{status:403});deletions++;return new Response(null,{status:204});};try{await call('cleanup',{id:job});assert.equal((await db.prepare('SELECT state FROM staff_source_disposals WHERE id=?',[job]).first()).state,'Cleanup pending');reject=false;await call('cleanup',{id:job});assert.equal(deletions,1);assert.equal((await db.prepare('SELECT state FROM staff_source_disposals WHERE id=?',[job]).first()).state,'Completed');}finally{globalThis.fetch=transport;}
- await db.prepare("UPDATE employees SET status='Suspended',employment_status='Ended',employment_end='2001-01-01' WHERE id=?",[record.id]).run();await dispose('Employee records');assert.equal((await db.prepare('SELECT email FROM employees WHERE id=?',[record.id]).first()).email,'erased-'+record.id+'@invalid.example');assert.equal(await db.prepare('SELECT employee_id FROM credentials WHERE employee_id=?',[record.id]).first(),null);
+ const roleId=randomUUID();
+ await insert("INSERT INTO staff_custom_roles(id,org_id,name,created_by) VALUES(?,'walshken','Disposal role fixture',?)",roleId,adminId);
+ await insert("INSERT INTO staff_custom_role_members(employee_id,org_id,role_id,assigned_by) VALUES(?,'walshken',?,?)",record.id,roleId,adminId);
+ await insert("INSERT INTO staff_chat_member_preferences(org_id,conversation_id,employee_id,updated_at) VALUES('walshken',?,?,?)",conversation,record.id,stamp);
+ const session=await db.prepare("SELECT id FROM sessions WHERE employee_id=? LIMIT 1",[record.id]).first();
+ await insert("INSERT INTO staff_chat_presence(org_id,employee_id,session_id,last_seen_at) VALUES('walshken',?,?,?)",record.id,session.id,stamp);
+ await insert("UPDATE employees SET status='Suspended',employment_status='Ended',employment_end='2001-01-01',login_username='retired-private-name' WHERE id=?",record.id);
+ await dispose('Employee records');
+ const retired=await db.prepare('SELECT email,login_username FROM employees WHERE id=?',[record.id]).first();
+ assert.equal(retired.email,'erased-'+record.id+'@invalid.example');
+ assert.equal(retired.login_username,null);
+ for(const table of ['credentials','staff_custom_role_members','staff_chat_member_preferences','staff_chat_presence']){
+  assert.equal(await db.prepare(`SELECT 1 FROM ${table} WHERE employee_id=?`,[record.id]).first(),null);
+ }
  console.log('PASS original attendance/timesheet and legally matured finalized-payroll deletion, private document/version cycles, durable S3 failure/retry/completion, leave removal and ended-account identity/credential destruction');
  await verifyEmployerWorkflows({db,request,admin,hr,person,runId,staff});
  await verifyEmployerWorkflows({db,request,admin,hr,person,runId,staff,companyRates:true});

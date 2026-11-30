@@ -5,6 +5,7 @@ export async function verifyProjectManagement({ db, request, admin, staff, hr, p
   process.env.WALSHKEN_TASK_DATASET="preview";
   process.env.WALSHKEN_CALENDAR_ENABLED="1";
   process.env.WALSHKEN_MANAGEMENT_TEAMS_ENABLED="1";
+  process.env.WALSHKEN_PROJECT_CHANNEL_SYNC_ENABLED="1";
   const manager=await person("employee","Assigned project manager","PROJECT-MANAGER-"+runId);
   const teamMember=await person("employee","Project team member","PROJECT-TEAM-"+runId);
   const outsider=await person("employee","Outside project","PROJECT-OUTSIDE-"+runId);
@@ -29,11 +30,17 @@ export async function verifyProjectManagement({ db, request, admin, staff, hr, p
   assert.equal(await found(hr),undefined);
   assert.equal(await found(outsider),undefined);
   assert.equal(await found(teamMember),undefined,"Team membership alone must not grant project access");
+  const thread=(await request("messages/create",201,admin,{kind:"Project",project,title:"Project coordination",members:[]})).id;
+  await request("conversation/"+thread,200,staff);
+  await request("conversation/"+thread,404,teamMember);
+  await request("conversation/"+thread,404,outsider);
+  await request("messages/member",409,admin,{conversation:thread,employee:staffId,operation:"remove"});
   await request("projects/assign",404,outsider,{id:project,revision:1,employees:[outsider.id]});
   await request("projects/assign",403,staff,{id:project,revision:1,employees:[staffId,outsider.id]});
   await request("projects/assign",403,manager,{id:project,revision:1,employees:[staffId,outsider.id]});
   await request("projects/edit",403,manager,{id:project,revision:1,name:proof,owner:manager.id});
   await request("projects/assign",200,manager,{id:project,revision:1,employees:[staffId,teamMember.id]});
+  await request("conversation/"+thread,200,teamMember);
   await request("projects/assign",200,manager,{id:project,revision:2,employees:[staffId,teamMember.id]});
   await request("projects/assign",409,manager,{id:project,revision:1,employees:[staffId]});
   assert.equal((await detail(teamMember)).assignments.length,2);
@@ -62,6 +69,8 @@ export async function verifyProjectManagement({ db, request, admin, staff, hr, p
   assert.equal(after.milestones[0].completed_by,teamMember.id);
   assert.equal(after.workload[0].milestones_done,1);
   await request("projects/assign",200,manager,{id:project,revision:4,employees:[teamMember.id]});
+  await request("conversation/"+thread,404,staff);
+  await request("conversation/"+thread,200,teamMember);
   assert.equal(await found(staff),undefined);
   assert.deepEqual(await datesFor(staff),[]);
   const retained=(await detail(admin)).assignments.find(row=>row.employee_id===staffId);

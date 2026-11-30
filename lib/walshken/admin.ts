@@ -13,7 +13,10 @@ import { verifiedStaffLocation } from "./jurisdiction-readiness";
 import {staffReadinessEnabled} from "./staff-permissions";
 import {peopleScope} from "./staff-governance";
 import {sendAccessCode,validateEmailSettings,verifyScanner} from "./staff-delivery";
-import { passwordMatches } from "./passwords";
+import { passwordHash, passwordMatches } from "./passwords";
+import { staffEmailOrigin } from "./resend";
+import { loginUsernamePattern, staffIdentityEnabled } from "./staff-identity-policy";
+import { workspaceRolesEnabled } from "./custom-staff-roles";
 import { documentsEnabled } from "./document-access";
 import {payrollEnabled} from "./payroll-access";
 import {calculatorIntegrationId,validateCalculatorSettings,verifyCalculatorConnection,type CalculatorSettings} from "./payroll-calculator";
@@ -30,6 +33,23 @@ import {
 
 const employmentStatuses = ["Active", "On leave", "Ended"] as const;
 const types = ["Full-time", "Part-time", "Fixed-term", "Contractor"] as const;
+const accessExpiresAt = () => new Date(Date.now() + 48 * 3_600_000).toISOString();
+
+function staffUsername(input: unknown, fallback?: string) {
+  const username = (str(input,"username",60,false) || fallback || "").toLowerCase();
+  if (username && !loginUsernamePattern.test(username)) return fail(400,"Use letters, numbers, dots, underscores or hyphens for the username. Start with a letter or number.");
+  if (fallback && !username) return fail(400,"Enter a username or an employee ID to use at sign-in.");
+  return username || null;
+}
+
+function optionalWorkEmail(input: unknown, identity: boolean) {
+  return identity && !str(input,"work email",254,false) ? null : email(input);
+}
+
+async function temporaryCredential() {
+  const password = randomBytes(24).toString("base64url");
+  return { password, hash:await passwordHash(password), expiresAt: accessExpiresAt() };
+}
 
 export async function adminAction(db: Db, actor: Actor, area: string, action: string, data: Record<string, unknown>) {
   if (area === "organization" && ["membership-add","membership-remove"].includes(action))
@@ -38,6 +58,7 @@ export async function adminAction(db: Db, actor: Actor, area: string, action: st
     if ((!canManage(actor) || actor.role === "manager") && !actor.permissions?.some(rule=>rule.effect==="allow" && rule.action.startsWith("people."))) return fail(403,"Employee administration access is required.");
     if (action === "add") {
       if(staffReadinessEnabled())await requireOrganizationAction(db,actor,'people.create');else requireSuper(actor);
+      const identity = staffIdentityEnabled();
       const target = id();
       const role = pick(data.role, roles.filter((role) => role !== "super_admin"), "staff role");
       if(!canSuper(actor)&&role!=='employee')return fail(403,'Only a Super Admin may create privileged staff accounts.');
@@ -52,23 +73,34 @@ export async function adminAction(db: Db, actor: Actor, area: string, action: st
         const supervisor = await scopedEmployee(db, actor, manager);
         if (!canManage(supervisor) || supervisor.status !== "Active" || supervisor.employment_status === "Ended") fail(400, "Choose an active manager.");
       }
-      const officeCountry=country(data.country), jurisdiction=str(data.jurisdiction,"jurisdiction",30);
-      if(staffReadinessEnabled()) verifiedStaffLocation(officeCountry,jurisdiction);
+      const hasEmploymentLocation = !identity || Boolean(data.country || data.jurisdiction);
+      const officeCountry = hasEmploymentLocation ? country(data.country) : "ZZ";
+      const jurisdiction = hasEmploymentLocation ? str(data.jurisdiction,"jurisdiction",30) : "";
+      if(staffReadinessEnabled() && hasEmploymentLocation) verifiedStaffLocation(officeCountry,jurisdiction);
+      const workEmail = optionalWorkEmail(data.email,identity);
+      const username = identity ? staffUsername(data.username,workEmail ? undefined : str(data.employeeNo,"employee ID",40,false)) : null;
+      const employeeNo = str(data.employeeNo || username,"employee ID",40);
+      const employmentStatus = identity ? pick(data.employmentStatus ?? "Active",employmentStatuses.filter(status=>status!=="Ended"),"employment status") : "Active";
       const code = randomBytes(27).toString("base64url");
+      const temporary = workEmail ? null : await temporaryCredential();
       await db.batch([
         stmt(db, `INSERT INTO employees
           (id,org_id,employee_no,name,email,role,title,department_id,division_id,office_id,manager_id,country,jurisdiction,time_zone,
-          employment_type,hire_date,contract_start,phone,expected_hours,break_policy,leave_days)
-          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, target, actor.org_id, str(data.employeeNo,"employee ID",40),
-          str(data.name,"employee name",100), email(data.email), role, str(data.title,"job title",100,false), department || null,
+          employment_type,hire_date,contract_start,phone,expected_hours,break_policy,leave_days,employment_status${identity ? ",login_username" : ""})
+          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?${identity ? ",?" : ""})`, target, actor.org_id, employeeNo,
+          str(data.name,"employee name",100), workEmail, role, str(data.title,"job title",100,false), department || null,
           division || null, office || null, manager || null, officeCountry, jurisdiction,
-          timeZone(data.timeZone), pick(data.employmentType || "Full-time",types,"employment type"),
+          timeZone(data.timeZone || (identity ? "UTC" : data.timeZone)), pick(data.employmentType || "Full-time",types,"employment type"),
           date(data.hireDate,"hire date",false), date(data.contractStart,"contract start date",false), str(data.phone,"phone number",40,false) || null,
           integer(data.expectedHours === "" || data.expectedHours == null ? "40" : data.expectedHours,"expected weekly hours",0,80), pick(data.breakPolicy || "unpaid",["paid","unpaid"],"break policy"),
-          data.leaveDays !== "" && data.leaveDays != null ? integer(data.leaveDays,"leave days",0,365) : null),
-        stmt(db, "INSERT INTO invitations (id,employee_id,code_hash,expires_at) VALUES (?,?,?,?)", id(), target, await digest(code), new Date(Date.now() + 48 * 3_600_000).toISOString()),
+          data.leaveDays !== "" && data.leaveDays != null ? integer(data.leaveDays,"leave days",0,365) : null, employmentStatus, ...(identity ? [username] : [])),
+        temporary
+          ? stmt(db,"INSERT INTO credentials (employee_id,password_hash,temporary_password_expires_at) VALUES (?,?,?)",target,temporary.hash,temporary.expiresAt)
+          : stmt(db,"INSERT INTO invitations (id,employee_id,code_hash,expires_at) VALUES (?,?,?,?)",id(),target,await digest(code),accessExpiresAt()),
         audit(db, actor, "Employee created", "employee", target),
+        ...(temporary ? [audit(db,actor,"Temporary password issued","identity",target)] : []),
       ]);
+      if (temporary) return json({ok:true,temporaryPassword:temporary.password,username,expiresAt:temporary.expiresAt,message:"Employee created. Share their sign-in name and temporary password privately."},201);
       return json({ ok: true, code, message: "Employee created. The activation code expires in 48 hours." }, 201);
     }
     const target = str(data.id, "employee", 80);
@@ -93,7 +125,11 @@ export async function adminAction(db: Db, actor: Actor, area: string, action: st
     if (action === "edit") {
       if(!canSuper(actor)){await requireEmployeeAction(db,actor,'people.edit',target,false);await requireEmployeeAction(db,actor,'people.employment',target,false);if(employee.country!==data.country||employee.jurisdiction!==data.jurisdiction)await requireEmployeeAction(db,actor,'people.jurisdiction',target,false);}
       const employeeNo = data.employeeNo === undefined ? employee.employee_no : str(data.employeeNo,"employee ID",40);
-      const workEmail = data.email === undefined ? employee.email : email(data.email);
+      const identity = staffIdentityEnabled();
+      const changesLogin = canSuper(actor);
+      const workEmail = data.email === undefined || (identity && !changesLogin) ? employee.email : optionalWorkEmail(data.email,identity);
+      const username = identity && changesLogin && (data.username !== undefined || !workEmail)
+        ? staffUsername(data.username ?? employee.login_username,workEmail ? undefined : employeeNo) : employee.login_username ?? null;
       const department = str(data.department, "department", 80, false);
       const division = str(data.division, "division", 80, false);
       const office = str(data.office, "office", 80, false);
@@ -101,12 +137,13 @@ export async function adminAction(db: Db, actor: Actor, area: string, action: st
       const hire = date(data.hireDate, "hire date", false);
       const contract = date(data.contractStart, "contract start date", false);
       const end = date(data.employmentEnd, "employment end date", false);
-      const officeCountry=country(data.country), jurisdiction=str(data.jurisdiction,"jurisdiction",30);
+      const locationPending = identity && employee.country === "ZZ" && !data.jurisdiction && (!data.country || data.country === "ZZ");
+      const officeCountry=locationPending ? "ZZ" : country(data.country), jurisdiction=locationPending ? "" : str(data.jurisdiction,"jurisdiction",30);
       if(await employmentTermsOn(db,employee,localDate(now(),employee.time_zone))){
         const baseline=await one<{employment_type:string;expected_hours:number}>(db,'SELECT employment_type,expected_hours FROM employees WHERE id=?',employee.id);
         if(officeCountry!==employee.country||jurisdiction!==employee.jurisdiction||data.timeZone!==employee.time_zone||data.employmentType!==baseline?.employment_type||str(data.office,'office',80,false)!==(employee.office_id??'')||Number(data.expectedHours)!==Number(baseline?.expected_hours))return fail(409,'This employee has effective employment assignments. Update work location, classification, office and working hours through Staff policies → Employment assignments.');
       }
-      if(staffReadinessEnabled()) verifiedStaffLocation(officeCountry,jurisdiction);
+      if(staffReadinessEnabled() && !locationPending) verifiedStaffLocation(officeCountry,jurisdiction);
       const employmentStatus = pick(data.employmentStatus ?? employee.employment_status ?? "Active",employmentStatuses,"employment status");
       if (employmentStatus==="Ended" && (editingOwnAdmin || !end)) {
         fail(400,editingOwnAdmin?"The Super Admin record must remain active.":"Record the end date before ending employment.");
@@ -131,48 +168,101 @@ export async function adminAction(db: Db, actor: Actor, area: string, action: st
           ) SELECT id FROM chain WHERE id=?`, manager, actor.org_id, actor.org_id, target);
           if (cycle) fail(400, "This reporting manager would create a reporting loop.");
         }
-        const current = await one<{email:string}>(tx,"SELECT email FROM employees WHERE id=? AND org_id=? FOR UPDATE",target,actor.org_id);
+        const current = await one<{email:string|null;login_username?:string|null}>(tx,`SELECT email${identity ? ",login_username" : ""} FROM employees WHERE id=? AND org_id=? FOR UPDATE`,target,actor.org_id);
         if (!current) return fail(404,"Employee record is unavailable.");
         await run(tx, `UPDATE employees SET employee_no=?,email=?,name=?,title=?,department_id=?,division_id=?,office_id=?,manager_id=?,
           country=?,jurisdiction=?,time_zone=?,employment_type=?,hire_date=?,contract_start=?,employment_end=?,
-          phone=?,expected_hours=?,break_policy=?,leave_days=?,work_schedule=?,holiday_calendar=?,holiday_days=?,employment_status=? WHERE id=? AND org_id=?`,
-          employeeNo, workEmail, str(data.name,"employee name",100), str(data.title,"job title",100,false), department || null, division || null,
+          phone=?,expected_hours=?,break_policy=?,leave_days=?,work_schedule=?,holiday_calendar=?,holiday_days=?,employment_status=?${identity ? ",login_username=?" : ""} WHERE id=? AND org_id=?`,
+          employeeNo, changesLogin || !identity ? workEmail : current.email, str(data.name,"employee name",100), str(data.title,"job title",100,false), department || null, division || null,
           office || null, manager || null, officeCountry, jurisdiction,
           timeZone(data.timeZone), pick(data.employmentType,types,"employment type"), hire, contract, end,
           str(data.phone,"phone number",40,false) || null, integer(data.expectedHours,"expected weekly hours",0,80),
           pick(data.breakPolicy,["paid","unpaid"],"break policy"), data.leaveDays !== "" && data.leaveDays != null ? integer(data.leaveDays,"leave days",0,365) : null,
           str(data.workSchedule,"work schedule",180,false) || null, str(data.holidayCalendar,"holiday calendar",100,false) || null,
           data.holidayDays !== "" && data.holidayDays != null ? integer(data.holidayDays,"annual holiday entitlement",0,365) : null,
-          employmentStatus,target, actor.org_id);
-        if (employmentStatus==="Ended" || current.email!==workEmail) {
+          employmentStatus,...(identity ? [changesLogin ? username : current.login_username] : []),target, actor.org_id);
+        const loginChanged = (!identity || changesLogin) && (current.email!==workEmail || (identity && current.login_username!==username));
+        if (employmentStatus==="Ended" || loginChanged) {
           const at=now();
           await run(tx,"UPDATE sessions SET ended_at=? WHERE employee_id=? AND ended_at IS NULL",at,target);
           await run(tx,"UPDATE invitations SET consumed_at=? WHERE employee_id=? AND consumed_at IS NULL",at,target);
         }
         await audit(tx, actor, "Employee profile updated", "employee", target).run();
-        if (current.email!==workEmail) await audit(tx,actor,"Staff sign-in email updated","identity",target).run();
+        if (loginChanged) await audit(tx,actor,identity ? "Staff sign-in identity updated" : "Staff sign-in email updated","identity",target).run();
       });
       return json({ ok: true, message: "Employee profile updated." });
     }
     if (action === "status") {
       const status = pick(data.status, ["Active","Suspended"], "account status");
-      if (status==="Active" && employee.employment_status==="Ended") return fail(409,"Update employment status before reactivating access.");
-      await db.batch([
-        stmt(db, "UPDATE employees SET status=? WHERE id=?", status, target),
-        stmt(db, "UPDATE sessions SET ended_at=? WHERE employee_id=? AND ended_at IS NULL AND ?='Suspended'", now(), target, status),
-        audit(db, actor, status === "Suspended" ? "Employee suspended" : "Employee reactivated", "employee", target),
-      ]);
+      await db.transaction(async tx => {
+        const identity=staffIdentityEnabled();
+        if (identity && status === "Suspended") await one(tx,"SELECT employee_id FROM credentials WHERE employee_id=? FOR UPDATE",target);
+        const current=await one<Pick<Actor,"role"|"employment_status">>(tx,"SELECT role,employment_status FROM employees WHERE id=? AND org_id=? FOR UPDATE",target,actor.org_id);
+        if (!current || current.role === "super_admin" || (!canSuper(actor) && current.role !== "employee")) return fail(403,"This employee is protected.");
+        if (status === "Active" && current.employment_status === "Ended") return fail(409,"Update employment status before reactivating access.");
+        await run(tx,"UPDATE employees SET status=? WHERE id=? AND org_id=?",status,target,actor.org_id);
+        if (status === "Suspended") {
+          const at=now();
+          await run(tx,"UPDATE sessions SET ended_at=? WHERE employee_id=? AND ended_at IS NULL",at,target);
+          if (identity) {
+            await run(tx,"UPDATE invitations SET consumed_at=? WHERE employee_id=? AND consumed_at IS NULL",at,target);
+            await run(tx,"UPDATE credentials SET temporary_password_expires_at=? WHERE employee_id=? AND temporary_password_expires_at>?",at,target,at);
+          }
+        }
+        await audit(tx,actor,status === "Suspended" ? "Employee suspended" : "Employee reactivated","employee",target).run();
+      });
       return json({ ok: true, message: `Employee ${status.toLowerCase()}.` });
     }
     if (action === "role") {
       requireSuper(actor);
       const role = pick(data.role, roles.filter((item) => item !== "super_admin"), "staff role");
-      await db.batch([stmt(db,"UPDATE employees SET role=? WHERE id=?",role,target), audit(db,actor,"Role changed","employee",target)]);
-      return json({ ok:true, message:"Staff role updated." });
+      const changed = await db.transaction(async tx => {
+        await one(tx,"SELECT id FROM organizations WHERE id=? FOR UPDATE",actor.org_id);
+        const current = await one<Pick<Actor,"role">>(tx,"SELECT role FROM employees WHERE id=? AND org_id=? FOR UPDATE",target,actor.org_id);
+        if (!current || current.role === "super_admin") return fail(403,"This administrator is protected.");
+        if (current.role === role) return false;
+        await run(tx,"UPDATE employees SET role=? WHERE id=? AND org_id=?",role,target,actor.org_id);
+        if (workspaceRolesEnabled()) await run(tx,"DELETE FROM staff_custom_role_members WHERE employee_id=? AND org_id=?",target,actor.org_id);
+        if (staffIdentityEnabled() || workspaceRolesEnabled()) {
+          await run(tx,"UPDATE sessions SET ended_at=? WHERE employee_id=? AND ended_at IS NULL",now(),target);
+        }
+        await audit(tx,actor,"Role changed","employee",target).run();
+        return true;
+      });
+      return json({ ok:true, message:changed && (staffIdentityEnabled() || workspaceRolesEnabled())?"Staff role updated. The employee must sign in again.":"Staff role saved." });
+    }
+    if (staffIdentityEnabled() && action === "revoke-sessions") {
+      requireSuper(actor);
+      await db.transaction(async tx => {
+        if (!await one(tx,"SELECT id FROM employees WHERE id=? AND org_id=? AND role<>'super_admin' FOR UPDATE",target,actor.org_id)) return fail(403,"This administrator is protected.");
+        await run(tx,"UPDATE sessions SET ended_at=? WHERE employee_id=? AND ended_at IS NULL",now(),target);
+        await audit(tx,actor,"All staff sessions revoked","identity",target).run();
+      });
+      return json({ok:true,message:"All sessions ended. The employee must sign in again."});
+    }
+    if (staffIdentityEnabled() && action === "temporary-password") {
+      requireSuper(actor);
+      const temporary = await temporaryCredential();
+      return db.transaction(async tx => {
+        await one(tx,"SELECT employee_id FROM credentials WHERE employee_id=? FOR UPDATE",target);
+        const active = await one<Actor>(tx,`SELECT * FROM employees WHERE id=? AND org_id=? AND role<>'super_admin'
+          AND status='Active' AND employment_status<>'Ended' FOR UPDATE`,target,actor.org_id);
+        if (!active) return fail(409,"Reactivate this employee before issuing a temporary password.");
+        const username = active.login_username ?? active.email;
+        if (!username) return fail(409,"Assign a sign-in name before issuing a temporary password.");
+        const at=now();
+        await run(tx,`INSERT INTO credentials (employee_id,password_hash,temporary_password_expires_at,updated_at) VALUES (?,?,?,?)
+          ON CONFLICT(employee_id) DO UPDATE SET password_hash=excluded.password_hash,temporary_password_expires_at=excluded.temporary_password_expires_at,updated_at=excluded.updated_at`,target,temporary.hash,temporary.expiresAt,at);
+        await run(tx,"UPDATE sessions SET ended_at=? WHERE employee_id=? AND ended_at IS NULL",at,target);
+        await run(tx,"UPDATE invitations SET consumed_at=? WHERE employee_id=? AND consumed_at IS NULL",at,target);
+        await audit(tx,actor,"Temporary password reset issued","identity",target).run();
+        return json({ok:true,temporaryPassword:temporary.password,username,expiresAt:temporary.expiresAt,message:"Temporary password issued and existing sessions ended."});
+      });
     }
     if (action === "invite" || (action === "email-invite" && staffReadinessEnabled())) {
       requireSuper(actor);
       if (employee.status !== "Active" || employee.employment_status==="Ended") return fail(409, "Reactivate this employee first.");
+      if (!employee.email) return fail(409,"This employee has no work email. Issue a temporary password for private handoff.");
       const code = randomBytes(27).toString("base64url");
       const invitationId = id();
       await db.batch([
@@ -181,10 +271,10 @@ export async function adminAction(db: Db, actor: Actor, area: string, action: st
         audit(db,actor,"Access code issued","employee",target),
       ]);
       if (action === "email-invite") {
-        const site = process.env.WALSHKEN_STAFF_EMAIL_ORIGIN;
-        if (!site || !/^https:\/\/[a-z0-9.-]+$/i.test(site)) return json({ok:true,code,message:"Email origin is unavailable. Use this access code through your approved delivery process."});
+        const site = staffEmailOrigin();
+        if (!site) return json({ok:true,code,message:"Email origin is unavailable. Use this access code through your approved delivery process."});
         const status = await sendAccessCode(db,employee.email,code,invitationId,site);
-        if (status==="sent") return json({ok:true,message:"Access code sent. It expires in 48 hours."});
+        if (status==="sent") return json({ok:true,message:"Email accepted by Resend. The access code expires in 48 hours."});
         return json({ok:true,code,message:"Email delivery failed. This code is valid for 48 hours."});
       }
       return json({ ok: true, code, message: "A new access code is ready. It expires in 48 hours." });

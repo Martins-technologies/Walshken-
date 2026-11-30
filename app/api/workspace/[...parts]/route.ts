@@ -1,3 +1,4 @@
+import { requireWorkspaceApi } from "@/lib/walshken/workspace-authorization";
 import { projectAction, projectLifecycleEnabled } from "@/lib/walshken/projects";
 import {saveNotificationEmailPreference} from "@/lib/walshken/notification-email";
 import {privacyAction,privacyDownload} from "@/lib/walshken/staff-privacy";
@@ -11,9 +12,11 @@ import { staffMfaAction } from "@/lib/walshken/staff-mfa";
 import { closeOtherSessions, removeAvatar, staffAvatar, updateAvatar, updateContactNumber } from "@/lib/walshken/staff-profile";
 import { adminAction } from "@/lib/walshken/admin";
 import { changePassword, login } from "@/lib/walshken/auth";
-import { documentAction, downloadDocument, messageAction, messageDocumentChoices, messagesFor, uploadDocument } from "@/lib/walshken/collaboration";
+import { staffIdentityEnabled } from "@/lib/walshken/staff-identity-policy";
+import { documentAction, downloadDocument, messageAction, messageDocumentChoices, messagesFor, uploadDocument, uploadMessageDocument } from "@/lib/walshken/collaboration";
 import { checkOrigin, currentActor, database, endSession, fail, handleError, json, needsStaffMfa, payload, pick, requireStaff } from "@/lib/walshken/server";
-import { view } from "@/lib/walshken/views";
+import { canOpen, view } from "@/lib/walshken/views";
+import { staffNotificationPulse } from "@/lib/walshken/staff-notification-pulse";
 import { payrollAction, taskDetails, timeAction, workAction } from "@/lib/walshken/work";
 
 export const runtime = "nodejs";
@@ -31,8 +34,13 @@ export async function GET(request: Request, context: Context) {
     if (needsStaffMfa(actor) && (area !== "view" || action !== "profile")) {
       return fail(403, "Set up your authenticator before using the staff workspace.");
     }
+    requireWorkspaceApi(actor,area,action,true);
     if(collaborationRelease()&&["files","task-comments"].includes(area))return fail(404,"This feature is not released yet.");
     const params = new URL(request.url).searchParams;
+    if (area === "notifications" && action === "pulse") {
+      if (!canOpen(actor, "notifications")) return fail(403,"Notifications are unavailable for this account.");
+      return json(await staffNotificationPulse(db, actor));
+    }
     if (area === "privacy-download") return await privacyDownload(db,actor,action);
     if (area === "profile" && action === "photo") return await staffAvatar(db, actor);
     if (area === "meeting") return await meetingDetail(db,actor,action);
@@ -40,7 +48,7 @@ export async function GET(request: Request, context: Context) {
     if (area === "view") return await view(db,actor,action,params);
     if (area === "files") return await downloadDocument(db,actor,action,params.get("mode")==="preview");
     if (area === "messages" && action === "attachments") return await messageDocumentChoices(db,actor,params.get("conversation")??"",params.get("q")??"");
-    if (area === "conversation") return await messagesFor(db,actor,action,params.get("q")??"",params.get("before")??"",params.get("pinned")==="1");
+    if (area === "conversation") return await messagesFor(db,actor,action,params.get("q")??"",params.get("before")??"",params.get("pinned")==="1",params.get("thread")??"",params.get("focus")??"");
     if (area === "task-comments") { requireStaff(actor); return json({rows:await taskDetails(db,actor,action)}); }
     return fail(404,"This workspace endpoint is unavailable.");
   } catch (error) { return handleError(error); }
@@ -54,6 +62,7 @@ export async function POST(request: Request, context: Context) {
     if(tasksEnabled()&&area==="tasks")return fail(404,"Use the secure task workflow.");
     if(documentsEnabled()&&area==="documents")return fail(404,"Use the secure document management endpoint.");
     if(area==="session"&&["login","bootstrap","activate","recover"].includes(action)) return await login(request,pick(action,["login","bootstrap","activate","recover"],"access method"),await payload(request));
+    if(area==="session"&&action==="first-password"&&staffIdentityEnabled()) return await login(request,action,await payload(request));
     const db=database();
     const actor=await currentActor(db,request);
     if(!actor) return fail(401,"Sign in to your staff workspace.");
@@ -61,10 +70,12 @@ export async function POST(request: Request, context: Context) {
     if(needsStaffMfa(actor) && (area!=="mfa" || !["setup","confirm"].includes(action))) {
       return fail(403,"Set up your authenticator before using the staff workspace.");
     }
+    requireWorkspaceApi(actor,area,action);
     if(area==="session"&&action==="close-others") return await closeOtherSessions(db,actor,request);
     if(area==="profile"&&action==="photo") return await updateAvatar(db,actor,request);
     if(area==="profile"&&action==="remove-photo") return await removeAvatar(db,actor);
     if(area==="documents"&&action==="upload") return await uploadDocument(db,actor,request);
+    if(area==="messages"&&action==="document-upload") return await uploadMessageDocument(db,actor,request);
     if(collaborationRelease()&&area!=="governance"&&area!=="privacy"&&!releasedMutationAreas.has(area))return fail(404,"This feature is not released yet.");
     const data=await payload(request);
     if(area==="notifications"&&action==="preferences")return await saveNotificationEmailPreference(db,actor,data);

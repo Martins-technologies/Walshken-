@@ -4,6 +4,8 @@ import {quarantinedUpload} from "./upload-quarantine";
 import { createHash } from "node:crypto";
 import { audit, decryptSettings, fail, one, type Actor,type Db } from "./server";
 import { staffReadinessEnabled } from "./staff-permissions";
+import { deliverResend, renderWalshkenEmail, resendPayload, resendSettings } from "./resend";
+export { validateEmailSettings } from "./resend";
 
 type ScannerSettings = { endpoint: string; apiKey: string };
 
@@ -56,22 +58,14 @@ export async function scanBytes(db:Db,bytes:Buffer):Promise<'clean'|'infected'> 
   return "clean";
 }
 
-type EmailSettings = { apiKey:string; from:string };
 export async function sendAccessCode(db: Db, to: string, code: string, invitationId: string, site: string) {
-  const row = await one<{configuration:string}>(db,"SELECT configuration FROM integrations WHERE id='resend' AND enabled=1");
-  if (!row) return "disconnected" as const;
-  const settings = await decryptSettings("resend",row.configuration) as EmailSettings;
-  const response = await fetch("https://api.resend.com/emails",{
-    method:"POST",headers:{Authorization:`Bearer ${settings.apiKey}`,"Content-Type":"application/json","Idempotency-Key":`staff-access/${invitationId}`},
-    body:JSON.stringify({from:settings.from,to:[to],subject:"Your Walshken staff access code",
-      text:`Open ${site}/staff and select “I have an activation or admin reset code.” Use this code within 48 hours: ${code}.`}),
-    redirect:"error",signal:AbortSignal.timeout(10_000),cache:"no-store",
-  }).catch(()=>null);
-  return response?.ok ? "sent" as const : "failed" as const;
-}
-
-export function validateEmailSettings(settings: EmailSettings) {
-  if (!/^re_[A-Za-z0-9_-]{10,200}$/.test(settings.apiKey) || !/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(settings.from)) {
-    return fail(400,"Provide a Resend API key and a verified sender email address.");
-  }
+  if (!to) return "disconnected" as const;
+  let settings;
+  try { settings=await resendSettings(db); } catch { return "failed" as const; }
+  if (!settings) return "disconnected" as const;
+  const message=renderWalshkenEmail("Your Walshken staff access code",[
+    "On the staff sign-in page, select “I have an activation or admin reset code.”", `Access code: ${code}`, "This code expires in 48 hours.",
+  ],{label:"Open staff sign-in",url:new URL("/staff",site).href},"Keep this code private. If you did not expect it, contact your Walshken administrator.");
+  const result=await deliverResend(settings,resendPayload(settings.from,to,message),`staff-access/${invitationId}`,10_000);
+  return result.receipt ? "sent" as const : "failed" as const;
 }

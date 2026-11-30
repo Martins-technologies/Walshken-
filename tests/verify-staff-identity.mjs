@@ -1,0 +1,145 @@
+import assert from "node:assert/strict";
+
+export async function verifyStaffIdentity({request,admin,adminMfa,enroll,db,secret}) {
+  const account = (email) => ({email,password:secret(),cookie:""});
+  const login = (user,status,mfaCode) => request("session/login",status,user,{identifier:user.email,password:user.password,mfaCode});
+  const firstPassword = (user,status,temporary,changes={}) => request("session/first-password",status,user,{
+    identifier:user.email,password:temporary,newPassword:user.password,confirmPassword:user.password,...changes,
+  });
+  const resetLimits = () => db.prepare("DELETE FROM rate_limits",[]).run();
+
+  const protectedReplay = {...admin,cookie:""};
+  assert.equal((await login(protectedReplay,428)).authenticatorRequired,true);
+  assert.equal(protectedReplay.cookie,"");
+  await request("view/profile",401,protectedReplay);
+
+  const employee = account("emp-017");
+  const created = await request("employees/add",201,admin,{name:"Username workflow",employeeNo:"EMP-017",role:"employee",hireDate:"2022-05-19"});
+  assert.equal(created.username,"emp-017");
+  assert.match(created.temporaryPassword,/^[A-Za-z0-9_-]{32}$/);
+  const registry = await request("view/employees?q=emp-017",200,admin);
+  const employeeRow=registry.rows[0];
+  assert.equal(employeeRow.email,null);
+  assert.equal(employeeRow.hire_date,"2022-05-19");
+  assert.equal(employeeRow.first_login_at,null);
+  assert.equal(employeeRow.activated_at,null);
+  await assert.rejects(()=>db.prepare("UPDATE employees SET login_username=NULL WHERE id=?",[employeeRow.id]).run(),/constraint/i);
+  assert.equal((await db.prepare("SELECT count(*)::int AS n FROM invitations WHERE employee_id=?",[employeeRow.id]).first()).n,0);
+  const persisted=await db.prepare("SELECT password_hash FROM credentials WHERE employee_id=?",[employeeRow.id]).first();
+  assert.match(persisted.password_hash,/^[0-9a-f]+:[0-9a-f]+$/);
+  assert.ok(!persisted.password_hash.includes(created.temporaryPassword));
+  await request("employees/add",409,admin,{name:"Duplicate",username:"EMP-017",employeeNo:"DUPE-01",role:"employee"});
+  const initialAttempt = await request("session/login",428,employee,{identifier:"EMP-017",password:created.temporaryPassword});
+  assert.equal(initialAttempt.passwordChangeRequired,true);
+  assert.equal(employee.cookie,"");
+  await request("view/profile",401,employee);
+  await firstPassword(employee,400,created.temporaryPassword,{confirmPassword:"different-password"});
+  await firstPassword(employee,200,created.temporaryPassword);
+  assert.equal(employee.cookie,"");
+  const activated = (await request("view/employees?q=emp-017",200,admin)).rows[0];
+  assert.ok(activated.activated_at);
+  assert.equal(activated.first_login_at,null);
+  await firstPassword(employee,401,created.temporaryPassword);
+  await login(employee,200);
+  const employeeProfile = await request("view/profile",200,employee);
+  assert.equal(employeeProfile.mfaRequired,false);
+  assert.equal(employeeProfile.row.login_username,"emp-017");
+  assert.ok(employeeProfile.row.first_login_at);
+  await request("mfa/setup",403,employee,{password:employee.password});
+  await request("employees/temporary-password",403,employee,{id:employeeRow.id});
+  await request("employees/revoke-sessions",403,employee,{id:employeeRow.id});
+
+  for (const role of ["hr","manager","guest","admin"]) {
+    const user=account(`${role}-no-email`);
+    const {temporaryPassword,username}=await request("employees/add",201,admin,{name:`Role ${role}`,username:user.email,role,employmentStatus:"On leave"});
+    assert.equal(username,user.email);
+    await firstPassword(user,200,temporaryPassword);
+    await login(user,200);
+    const profile=await request("view/profile",200,user);
+    assert.equal(profile.mfaRequired,role==="admin");
+    if (role==="admin") {
+      assert.equal(profile.enrollmentOnly,true);
+      await request("view/dashboard",403,user);
+      const factor = await enroll(user);
+      assert.ok((await request("view/profile",200,user)).row.mfa_enabled);
+      await request("session/login",428,null,{identifier:user.email,password:user.password});
+      await request("mfa/disable",409,user,{password:user.password});
+      const administratorRecovery=await request("governance/recover-mfa",200,admin,{
+        employee:(await request(`view/employees?q=${username}`,200,admin)).rows[0].id,
+        password:admin.password,code:adminMfa.recoveryCodes[0],reason:"QA identity checked in person",
+      });
+      await request("view/profile",401,user);
+      await request("session/activate",200,user,{identifier:user.email,password:user.password,code:administratorRecovery.code});
+      await resetLimits();
+      await login(user,200);
+      assert.equal((await request("view/profile",200,user)).enrollmentOnly,true);
+      assert.ok(factor.recoveryCodes.length);
+    } else {
+      assert.equal(profile.row.employment_status,"On leave");
+      await request("mfa/setup",403,user,{password:user.password});
+    }
+  }
+
+  const mailbox=account("legacy-employee@walshken.test");
+  const invite=await request("employees/add",201,admin,{name:"Email workflow",email:mailbox.email,employeeNo:"LEGACY-01",role:"employee"});
+  assert.ok(invite.code);
+  assert.equal(invite.temporaryPassword,undefined);
+  await request("session/activate",200,mailbox,{email:mailbox.email,password:mailbox.password,code:invite.code});
+  await request("session/login",200,mailbox,{email:mailbox.email,password:mailbox.password});
+  const mailboxId=(await request("view/employees?q=legacy-01",200,admin)).rows[0].id;
+  const mailboxReset=await request("employees/temporary-password",200,admin,{id:mailboxId});
+  process.env.WALSHKEN_STAFF_IDENTITY_ENABLED="0";
+  try {
+    await request("view/profile",401,mailbox);
+    await request("session/login",401,mailbox,{email:mailbox.email,password:mailboxReset.temporaryPassword});
+    const legacyReset=await request("employees/invite",200,admin,{id:mailboxId});
+    await request("session/activate",200,mailbox,{email:mailbox.email,password:mailbox.password,code:legacyReset.code});
+    await request("session/login",200,mailbox,{email:mailbox.email,password:mailbox.password});
+  } finally { process.env.WALSHKEN_STAFF_IDENTITY_ENABLED="1"; }
+
+  await request("employees/revoke-sessions",200,admin,{id:employeeRow.id});
+  await request("view/profile",401,employee);
+  await request("employees/status",200,admin,{id:employeeRow.id,status:"Suspended"});
+  await login(employee,401);
+  await request("employees/temporary-password",409,admin,{id:employeeRow.id});
+  await request("employees/status",200,admin,{id:employeeRow.id,status:"Active"});
+  await resetLimits();
+  await login(employee,200);
+  await request("employees/invite",409,admin,{id:employeeRow.id});
+  const replacement=await request("employees/temporary-password",200,admin,{id:employeeRow.id});
+  await request("view/profile",401,employee);
+  await login(employee,401);
+  await request("employees/status",200,admin,{id:employeeRow.id,status:"Suspended"});
+  await request("employees/status",200,admin,{id:employeeRow.id,status:"Active"});
+  const expired=await firstPassword(employee,401,replacement.temporaryPassword);
+  assert.match(expired.error,/valid temporary password/i);
+  const fresh = await request("employees/temporary-password",200,admin,{id:employeeRow.id});
+  employee.password=secret();
+  await firstPassword(employee,200,fresh.temporaryPassword);
+  await login(employee,200);
+
+  await resetLimits();
+  await request("employees/role",200,admin,{id:employeeRow.id,role:"admin"});
+  await request("view/profile",401,employee);
+  await login(employee,200);
+  assert.equal((await request("view/profile",200,employee)).enrollmentOnly,true);
+  const secondFactor=await enroll(employee);
+  const cookieBeforeDowngrade=employee.cookie;
+  await request("employees/role",200,admin,{id:employeeRow.id,role:"employee"});
+  await request("view/profile",401,{cookie:cookieBeforeDowngrade});
+  await resetLimits();
+  await login(employee,200);
+  assert.equal((await request("view/profile",200,employee)).mfaRequired,false);
+  const oldUnverifiedCookie=employee.cookie;
+  await request("employees/role",200,admin,{id:employeeRow.id,role:"admin"});
+  await request("view/profile",401,{cookie:oldUnverifiedCookie});
+  await login(employee,428);
+  await login(employee,200,secondFactor.recoveryCodes[0]);
+  const session=await db.prepare("SELECT mfa_verified_at FROM sessions WHERE employee_id=? AND ended_at IS NULL",[employeeRow.id]).first();
+  assert.ok(session.mfa_verified_at);
+
+  const nonExisting=account("nonexisting-user");
+  for(let n=0;n<6;n++) await request("session/login",401,nonExisting,{identifier:n%2?nonExisting.email.toUpperCase():nonExisting.email,password:nonExisting.password});
+  await login(nonExisting,429);
+  console.log("PASS username onboarding, 48-hour one-time passwords, enrollment-only sessions, all built-in MFA levels, administrator-assisted recovery, legacy email, expiration, role changes, throttling and revocation");
+}

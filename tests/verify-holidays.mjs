@@ -25,12 +25,24 @@ if(process.env.WALSHKEN_TEST_SOURCE==="1") {
   copyFileSync(join(process.cwd(),"supabase/migrations/20261126045000_management_meeting_invitations.sql"),join(sandbox,"drizzle/0023_meeting_invitations.sql"));
   copyFileSync(join(process.cwd(),"supabase/migrations/20261126090100_meeting_recording_policy.sql"),join(sandbox,"drizzle/0024_meeting_recording_policy.sql"));
   copyFileSync(join(process.cwd(),"supabase/migrations/20261126091500_staff_meeting_internal_reminders.sql"),join(sandbox,"drizzle/0025_meeting_reminders.sql"));
+  const collaborationMigrations=[
+    "20261130200000_staff_chat_realtime.sql",
+    "20261201110000_custom_staff_roles.sql",
+    "20261201110500_staff_username_identity.sql",
+    "20261201110501_staff_username_identifier_required.sql",
+    "20261201111500_chat_document_uploads.sql",
+    "20261201112000_staff_chat_extras.sql",
+  ];
+  for(const [index,name] of collaborationMigrations.entries()){
+    copyFileSync(join(process.cwd(),"supabase/migrations",name),join(sandbox,"drizzle","00"+(26+index)+"_collaboration.sql"));
+  }
 }
 if(process.env.WALSHKEN_TEST_FINAL_OPS==="1") copyFileSync(join(process.cwd(),"supabase/migrations/20261125093948_project_lifecycle_and_workforce_reporting.sql"),join(sandbox,"drizzle/0019_operations.sql"));
 if(process.env.WALSHKEN_TEST_FINAL_OPS==="1") copyFileSync(join(process.cwd(),"supabase/migrations/20261125101811_reviewed_leave_carry_forward.sql"),join(sandbox,"drizzle/0020_leave_carry.sql"));
 if(process.env.WALSHKEN_TEST_FINAL_OPS==="1") {
   copyFileSync(join(process.cwd(),"supabase/migrations/20261125231710_staff_unit_memberships.sql"),join(sandbox,"drizzle/0021_staff_units.sql"));
   copyFileSync(join(process.cwd(),"supabase/migrations/20261126041500_project_assignments_and_deliverables.sql"),join(sandbox,"drizzle/0022_projects.sql"));
+  copyFileSync(join(process.cwd(),"supabase/migrations/20261201111501_project_conversation_memberships.sql"),join(sandbox,"drizzle/0022a_project_conversations.sql"));
 }
 const repository=process.cwd();
 process.chdir(sandbox);

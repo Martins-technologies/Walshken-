@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { ConnectionStateToast, GridLayout, LiveKitRoom, ParticipantTile, RoomAudioRenderer, StartAudio, useLocalParticipant, useRoomContext, useTracks } from "@livekit/components-react";
 import { Track } from "livekit-client";
+import { Mic, MicOff, Video, VideoOff } from "lucide-react";
 import "@livekit/components-styles";
 import { Icon } from "./brand";
 import styles from "./client-calls.module.css";
@@ -42,7 +43,7 @@ function duration(call: Call) {
   return elapsed < 60 ? `${elapsed}s` : `${Math.floor(elapsed/60)}m ${elapsed%60}s`;
 }
 
-function CallMedia({mode,contact,onEnd,onFailure}:{mode:Mode;contact:string;onEnd:()=>void;onFailure:(message:string)=>void}) {
+function CallMedia({mode,contact,client,onEnd,onFailure}:{mode:Mode;contact:string;client:boolean;onEnd:()=>void;onFailure:(message:string)=>void}) {
   const room=useRoomContext();
   const {localParticipant,isMicrophoneEnabled,isCameraEnabled}=useLocalParticipant();
   const cameras=useTracks([{source:Track.Source.Camera,withPlaceholder:true}]);
@@ -78,10 +79,10 @@ function CallMedia({mode,contact,onEnd,onFailure}:{mode:Mode;contact:string;onEn
     </div> : <div className={styles.audioStage}><span aria-hidden="true"><Icon name="phone" size={29}/></span><strong>{contact}</strong></div>}
     <div className={styles.mediaControls} aria-label="Call controls">
       <button type="button" className="btn btn-outline btn-small" aria-pressed={isMicrophoneEnabled} onClick={()=>void toggle("microphone")}>
-        <Icon name="mic" size={16}/>{isMicrophoneEnabled?"Mute microphone":"Unmute microphone"}
+        {client?(isMicrophoneEnabled?<Mic size={16} aria-hidden="true"/>:<MicOff size={16} aria-hidden="true"/>):<Icon name="mic" size={16}/>}{isMicrophoneEnabled?"Mute microphone":"Unmute microphone"}
       </button>
       {mode==="Video"&&<button type="button" className="btn btn-outline btn-small" aria-pressed={isCameraEnabled} onClick={()=>void toggle("camera")}>
-        <Icon name="video" size={16}/>{isCameraEnabled?"Turn camera off":"Turn camera on"}
+        {client?(isCameraEnabled?<Video size={16} aria-hidden="true"/>:<VideoOff size={16} aria-hidden="true"/>):<Icon name="video" size={16}/>}{isCameraEnabled?"Turn camera off":"Turn camera on"}
       </button>}
       {devices.length>0&&mode==="Video"&&<label className={styles.audioOutput}>Audio output
         <select value={audioDevice} onChange={event=>void changeOutput(event.target.value)}>
@@ -95,6 +96,7 @@ function CallMedia({mode,contact,onEnd,onFailure}:{mode:Mode;contact:string;onEn
 }
 
 export function ClientCalls({audience,caseId,compact=false}:{audience:Audience;caseId?:string;compact?:boolean}) {
+  const client=audience==="client";
   const [data,setData]=useState<Activity|null>(null);
   const [notice,setNotice]=useState("");
   const [error,setError]=useState("");
@@ -192,26 +194,29 @@ export function ClientCalls({audience,caseId,compact=false}:{audience:Audience;c
       if(type==="accept"&&result.call.canJoin){await join(call.id);return;}
       if(type==="end")clearMedia();
       if(messages[result.call.status])setNotice(messages[result.call.status]);
+      if(client&&result.call.status==="Ended")setNotice("Call ended.");
     });
   }
 
   if(compact&&!selected)return null;
-  return <section className={styles.calls} aria-label="Client and company calls" aria-busy={!!action}>
-    {!compact&&<header className={styles.header}><div><h2>{audience==="client"?"Call Walshken":"Client calls"}</h2>
-      <p>{audience==="client"?"Use audio or video to speak with an approved Walshken contact.":"Make and receive calls for cases and company routes assigned to you."}</p></div>
+  return <section className={`${styles.calls}${client?` ${styles.clientCalls}`:""}`} aria-label="Client and company calls" aria-busy={!!action}>
+    {!compact&&<header className={styles.header}><div className={client?styles.headerIntro:undefined}>
+      {client&&<span className={styles.headerIcon}><Icon name="phone" size={22}/></span>}
+      <div><h2>{client?"Call Walshken":"Client calls"}</h2>
+      <p>{client?"Use audio or video to speak with an approved Walshken contact.":"Make and receive calls for cases and company routes assigned to you."}</p></div></div>
       {data?.configured&&<button type="button" className="btn btn-outline btn-small" aria-pressed={ringingEnabled} onClick={()=>void toggleRinging()}>
         <Icon name="bell" size={16}/>{ringingEnabled?"Mute ringing":"Enable ringing sound"}
       </button>}
     </header>}
-    {(error||activityError)&&<div className={styles.error} role="alert"><span>{error||activityError}</span><button className="btn btn-outline btn-small" type="button" onClick={()=>{setError("");void refresh();}}>Refresh</button></div>}
-    {notice&&<p className={styles.notice} role="status">{notice}</p>}
+    {(error||activityError)&&<div className={styles.error} role="alert"><span>{client&&<Icon name="alert" size={18}/>} {error||activityError}</span><button className="btn btn-outline btn-small" type="button" onClick={()=>{setError("");void refresh();}}>Refresh</button></div>}
+    {notice&&<p className={styles.notice} data-ended={client&&notice==="Call ended."?true:undefined} role="status">{client&&<Icon name={notice==="Call ended."?"success":"phone"} size={17}/>} {notice}</p>}
     {action&&<p className="sr-only" role="status">{action}…</p>}
-    {!data&&!error&&!activityError&&<p className={styles.empty} role="status">Loading calling access…</p>}
+    {!data&&!error&&!activityError&&<p className={styles.empty} role="status">{client&&<Icon name="phone" size={17}/>} Loading calling access…</p>}
     {data&&!data.configured&&!selected&&<p className={styles.notice}>{audience==="client"?"Walshken calling is temporarily unavailable.":"Calling is temporarily unavailable. Ask a Super Admin to verify the LiveKit connection."}</p>}
-    {selected&&<div className={styles.activeCall} aria-label={`${selected.direction} ${selected.mode.toLowerCase()} call`}>
+    {selected&&<div className={styles.activeCall} data-call-status={client?selected.status:undefined} aria-label={`${selected.direction} ${selected.mode.toLowerCase()} call`}>
       <div className={styles.activeHeader}>
         <span className={styles.callIcon} aria-hidden="true"><Icon name={selected.mode==="Video"?"video":"phone"} size={24}/></span>
-        <div><strong>{selected.contact}</strong><p role="status">{incoming?`Incoming ${selected.mode.toLowerCase()} call`:selected.status==="Ringing"?"Calling…":selected.status==="Accepted"?"Call accepted. Connecting…":"Call connected"}</p></div>
+        <div><strong>{selected.contact}</strong><p role="status">{incoming?`Incoming ${selected.mode.toLowerCase()} call`:selected.status==="Ringing"?"Calling…":selected.status==="Accepted"?(client&&!media?"Call accepted. Join when you’re ready.":"Call accepted. Connecting…"):(client&&!media?"Call in progress":"Call connected")}</p></div>
         {selected.status==="Ringing"&&(incoming?<div className={styles.actions}>
           <button type="button" className="btn btn-blue btn-small" disabled={!!action} onClick={()=>respond("accept",selected)}>Accept</button>
           <button type="button" className="btn btn-outline btn-small" disabled={!!action} onClick={()=>respond("decline",selected)}>Decline</button>
@@ -226,14 +231,15 @@ export function ClientCalls({audience,caseId,compact=false}:{audience:Audience;c
           onDisconnected={()=>{mediaId.current=null;setMedia(null);if(!haltMedia.current)setNotice("The connection closed. Rejoin while the call is active.");void refresh();}}
           onError={()=>{clearMedia();setError("The media connection failed. Try joining again.");}}
           onMediaDeviceFailure={()=>setError("Camera or microphone access failed. Check your browser and device permissions.")}>
-          <CallMedia mode={media.mode} contact={selected.contact} onEnd={()=>respond("end",selected)} onFailure={setError}/>
+          <CallMedia mode={media.mode} contact={selected.contact} client={client} onEnd={()=>respond("end",selected)} onFailure={setError}/>
         </LiveKitRoom>
       </div>}
     </div>}
     {!compact&&data&&<>
       <div className={styles.sectionHeading}><h3>{audience==="client"?"Approved contacts":"Assigned clients"}</h3></div>
       {data.destinations.length ? <ul className={styles.contactList}>{data.destinations.map(contact=><li key={`${contact.caseId??"company"}:${contact.id}`}>
-        <div><span className={styles.contactKind}>{contact.kind}</span><strong>{contact.name}</strong>{contact.detail&&<small>{contact.detail}</small>}</div>
+        {client&&<span className={styles.contactIcon}><Icon name={contact.kind==="Representative"?"user":contact.kind==="Office"?"building":"users"} size={20}/></span>}
+        <div className={client?styles.contactName:undefined}><span className={styles.contactKind}>{contact.kind}</span><strong>{contact.name}</strong>{contact.detail&&<small>{contact.detail}</small>}</div>
         <div className={styles.actions}>
           {contact.available&&data.configured?<><button type="button" className="btn btn-outline btn-small" disabled={!!action||!!selected} onClick={()=>start(contact,"Audio")} aria-label={`Audio call ${contact.name}`}><Icon name="phone" size={16}/>Audio</button>
             <button type="button" className="btn btn-outline btn-small" disabled={!!action||!!selected} onClick={()=>start(contact,"Video")} aria-label={`Video call ${contact.name}`}><Icon name="video" size={16}/>Video</button></>:<span className={styles.status}>Unavailable</span>}

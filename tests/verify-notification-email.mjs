@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { processNotificationEmails } from '../lib/walshken/notification-email.ts';
 import { encryptSettings, notify } from '../lib/walshken/server.ts';
+import { POST as receiveResend } from '../app/api/email/resend/route.ts';
 
 export async function verifyNotificationEmail({db,request,admin,staff,adminId,staffId}) {
  const sql=(statement,...args)=>db.prepare(statement,args);
@@ -41,6 +42,19 @@ export async function verifyNotificationEmail({db,request,admin,staff,adminId,st
   process.env.WALSHKEN_NOTIFICATION_EMAIL_ENABLED='1';
   process.env.WALSHKEN_SITE_URL='https://www.walshken.com';
   const initial=await prefs();assert.equal(initial.enabled,false);assert.equal(initial.revision,0);assert.equal(initial.providerConfigured,false);
+  process.env.WALSHKEN_RESEND_API_KEY=key;
+  process.env.WALSHKEN_RESEND_FROM='verified@walshken.test';
+  assert.equal((await prefs()).providerConfigured,true,'Server-only credentials can configure sending');
+  delete process.env.WALSHKEN_RESEND_API_KEY;delete process.env.WALSHKEN_RESEND_FROM;
+  await request('notifications/pulse',401);
+  const personal=await insert(staffId);
+  const privatePulse=await request('notifications/pulse',200,staff);
+  assert.deepEqual(Object.keys(privatePulse).sort(),['latest','unread']);
+  assert.equal(privatePulse.latest.id,personal);
+  await request('notifications/read',404,admin,{id:personal});
+  assert.equal((await request('notifications/pulse',200,staff)).unread,privatePulse.unread);
+  await request('notifications/read',200,staff,{id:personal});
+  assert.equal((await request('notifications/pulse',200,staff)).unread,privatePulse.unread-1);
   const old=await insert();assert.equal(await count(),0,'Default-off must not queue email');
   await request('notifications/preferences',401,null,{enabled:true,revision:0});
   await request('notifications/preferences',400,admin,{enabled:'yes',revision:0});
@@ -50,7 +64,10 @@ export async function verifyNotificationEmail({db,request,admin,staff,adminId,st
   const preview=await insert(adminId,'preview');assert.equal(await current(preview),null,'Preview notifications cannot enter the public production email queue');
   const first=await insert();assert.equal((await current(first)).status,'Pending');
   assert.equal((await processNotificationEmails(db)).provider,'disconnected');assert.equal(sends.length,0);assert.equal((await current(first)).attempts,0);
+  process.env.WALSHKEN_RESEND_API_KEY=key;
+  process.env.WALSHKEN_RESEND_FROM='verified@walshken.test';
   await configure(0);assert.equal((await processNotificationEmails(db)).provider,'disconnected');assert.equal(sends.length,0);
+  delete process.env.WALSHKEN_RESEND_API_KEY;delete process.env.WALSHKEN_RESEND_FROM;
   await configure();responses=[503];
   const retry=await processNotificationEmails(db);assert.equal(retry.retry,1);assert.equal(sends.length,1);
   let row=await current(first);assert.equal(row.status,'Retry');assert.equal(row.attempts,1);assert.ok(row.encrypted_payload);assert.ok(!row.encrypted_payload.includes(admin.email));assert.ok(!row.encrypted_payload.includes(key));
@@ -58,6 +75,22 @@ export async function verifyNotificationEmail({db,request,admin,staff,adminId,st
   await due(first);const resent=await processNotificationEmails(db);assert.equal(resent.sent,1);assert.equal(sends.length,2);assert.equal(sends[0].key,sends[1].key);assert.deepEqual(sends[0].body,sends[1].body,'Retry body must be exactly stable');
   row=await current(first);assert.equal(row.status,'Sent');assert.equal(row.attempts,2);assert.equal(row.encrypted_payload,null);assert.ok(row.provider_id);
   await processNotificationEmails(db);assert.equal(sends.length,2,'A completed receipt must not resend');
+  const signingKey=randomBytes(32);
+  process.env.WALSHKEN_RESEND_WEBHOOK_SECRET='whsec_'+signingKey.toString('base64');
+  const signed=async(type,offset,invalid=false)=>{
+    const payload=JSON.stringify({type,created_at:new Date(Date.now()+offset).toISOString(),data:{email_id:row.provider_id,to:['PRIVATE recipient']}});
+    const id=randomUUID(),stamp=String(Math.floor(Date.now()/1000));
+    const signature=createHmac('sha256',signingKey).update(id+'.'+stamp+'.'+payload).digest('base64');
+    return receiveResend(new Request('https://preview.walshken.test/api/email/resend',{method:'POST',body:payload,
+      headers:{'svix-id':id,'svix-timestamp':stamp,'svix-signature':'v1,'+(invalid?'invalid':signature)}}));
+  };
+  assert.equal((await signed('email.delivered',-2000,true)).status,401);
+  assert.equal((await signed('email.delivered',-2000)).status,200);
+  assert.equal((await signed('email.delivery_delayed',-1000)).status,200);
+  assert.equal((await prefs()).deliveries.find(item=>item.id===first).status,'Delivered');
+  assert.equal((await signed('email.complained',-500)).status,200);
+  assert.equal((await signed('email.delivered',-1500)).status,200);
+  assert.equal((await prefs()).deliveries.find(item=>item.id===first).status,'Complained');
   assert.equal((await prefs(staff)).deliveries.length,0,'Recipient cannot see another employee delivery activity');
   const visible=JSON.stringify(await prefs());for(const forbidden of [key,'encrypted_payload','transport_key_hash','SECRET_PROVIDER_ERROR'])assert.ok(!visible.includes(forbidden));
   console.log('PASS default-off consent, no backfill, provider-disabled handling, preview isolation, encrypted queue, bounded retry and exact idempotent payload');
@@ -74,6 +107,9 @@ export async function verifyNotificationEmail({db,request,admin,staff,adminId,st
   console.log('PASS helper/direct-insert capture, concurrent lease claims, opt-out cancellation, read notifications, suspended/ended exclusion and expired queue suppression');
 
   const permanent=await insert();responses=[422];await processNotificationEmails(db);assert.equal((await current(permanent)).status,'Failed');const permanentCount=sends.length;await processNotificationEmails(db);assert.equal(sends.length,permanentCount);
+  const noReceipt=await insert();responses=[()=>Response.json({})];await processNotificationEmails(db);
+  assert.equal((await current(noReceipt)).status,'Retry');assert.equal((await current(noReceipt)).error_code,'missing_provider_receipt');
+  await due(noReceipt);await processNotificationEmails(db);assert.equal((await current(noReceipt)).status,'Sent');
   const uncertainty=await insert();responses=['timeout'];await processNotificationEmails(db);assert.equal((await current(uncertainty)).status,'Retry');const uncertainRequest=sends.at(-1);await due(uncertainty);await processNotificationEmails(db);assert.equal((await current(uncertainty)).status,'Sent');assert.deepEqual(sends.at(-1),uncertainRequest);
   const limit=await insert();responses=[429];await processNotificationEmails(db);row=await current(limit);assert.equal(row.status,'Retry');assert.ok(Date.parse(row.available_at)-Date.now()>100_000,'Honor Retry-After');await sql('UPDATE notification_email_outbox SET attempts=6,available_at=? WHERE id=?','2000-01-01T00:00:00.000Z',limit).run();const beforeLimit=sends.length;await processNotificationEmails(db);assert.equal((await current(limit)).error_code,'retry_limit');assert.equal(sends.length,beforeLimit);
   const expired=await insert();responses=['timeout'];await processNotificationEmails(db);await sql('UPDATE notification_email_outbox SET first_attempt_at=?,available_at=? WHERE id=?',new Date(Date.now()-23.5*3600000).toISOString(),'2000-01-01T00:00:00.000Z',expired).run();const beforeExpiry=sends.length;await processNotificationEmails(db);assert.equal((await current(expired)).error_code,'retry_limit');assert.equal(sends.length,beforeExpiry,'Do not retry after the provider idempotency safety window');
@@ -85,5 +121,5 @@ export async function verifyNotificationEmail({db,request,admin,staff,adminId,st
   const abandoned=await insert();responses=['timeout'];await processNotificationEmails(db);const lost=sends.at(-1);await sql("UPDATE notification_email_outbox SET status='Processing',lease_token='abandoned',lease_until='2000-01-01T00:00:00.000Z' WHERE id=?",abandoned).run();await processNotificationEmails(db);assert.equal((await current(abandoned)).status,'Sent');assert.deepEqual(sends.at(-1),lost);
   const disabled=await insert();delete process.env.WALSHKEN_NOTIFICATION_EMAIL_ENABLED;const beforeFlag=sends.length;await processNotificationEmails(db);assert.equal(sends.length,beforeFlag);assert.equal((await current(disabled)).status,'Pending');
   console.log('PASS expired lease recovery, durable receipts and deployment flag enforcement; all provider calls were mocked');
- } finally { globalThis.fetch=originalFetch; }
+ } finally { globalThis.fetch=originalFetch; delete process.env.WALSHKEN_RESEND_WEBHOOK_SECRET; }
 }

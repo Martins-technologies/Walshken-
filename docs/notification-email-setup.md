@@ -25,13 +25,19 @@ p=MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQC9XzyxeFrl2uKRh9bEFB5kw+s7YrSaYdFPVX4aJc
 
 The DKIM value is a public DNS verification key, not an API credential.
 
+Use the SPF, DKIM and return-path values shown by the company's Resend account if it uses a different sending domain or region. Review the domain's existing DMARC policy with the DNS owner and use the provider's guidance before adding a record or changing enforcement. The sending domain must show Verified in Resend before a real delivery test.
+
 ## Activation
 
-After the records resolve, verify `notify.walshken.com` in Resend. Create a sending-only API key restricted to this domain, then save that protected key and an address such as `staff@notify.walshken.com` in the Staff Portal's Super Admin integration settings. The example is a sending identity; it does not create a receiving mailbox.
+After the records resolve, verify `notify.walshken.com` in Resend. Create a sending-only API key restricted to this domain. Save the key as the sensitive, server-only `WALSHKEN_RESEND_API_KEY` and the verified sender address as `WALSHKEN_RESEND_FROM` in Vercel. Scope each variable to the intended deployment target. The sender address identifies outgoing mail and does not create a receiving mailbox. Existing Super Admin Resend settings remain supported, including an explicit disable. Leave branch Preview without shared sending credentials unless real test email is authorized.
 
 The deployment's staff-email origin must be `https://www.walshken.com`. The application never puts its API key, session token, payroll values, or private notification body in an email. A recipient follows the secure portal link and signs in to view the notification.
 
-Each employee must enable email notifications themselves. Opting out cancels pending delivery for that employee. Disabled, suspended, or ended accounts must not receive queued notifications. Provider acceptance and inbox delivery are separate states; a successful API response does not establish inbox receipt.
+Set `WALSHKEN_NOTIFICATION_EMAIL_ENABLED=1` in the target deployment to offer work-email alerts. Each employee with a work mailbox enables alerts in their own preferences. Opting out cancels pending delivery for that employee. The worker excludes disabled, suspended and ended accounts. Preview workflow notices cannot enter the production email queue.
+
+For verified delivery status, configure a Resend webhook at the intended portal origin's `/api/email/resend` endpoint. Subscribe to `email.delivered`, `email.delivery_delayed`, `email.bounced`, `email.complained` and `email.failed`. Store its signing secret in `WALSHKEN_RESEND_WEBHOOK_SECRET` in the same deployment. The portal records the provider receipt ID, status and timestamps. The provider API's accepted state confirms a send request, while the signed delivery event confirms acceptance by the recipient's mail server.
+
+The staff inbox and unread badge work independently of email. Employees may also enable generic desktop alerts per browser. These alerts require browser permission and an open workspace tab. The setting does not enable email or send workplace details to the operating system.
 
 ## Release limitation
 

@@ -2,9 +2,9 @@
 import "@livekit/components-styles";
 import "./calls-workspace.css";
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { LiveKitRoom, PreJoin, GridLayout, ParticipantTile, FocusLayout, RoomAudioRenderer, ControlBar, ConnectionStateToast, StartAudio, useLocalParticipantPermissions, useTracks, useRoomContext } from "@livekit/components-react";
-import { Track } from "livekit-client";
-import { TrackSource } from "@livekit/protocol";
+import { LiveKitRoom, PreJoin, GridLayout, ParticipantTile, FocusLayout, RoomAudioRenderer, ControlBar, StartAudio, useConnectionState, useLocalParticipant, useLocalParticipantPermissions, useTracks, useRoomContext } from "@livekit/components-react";
+import { ConnectionState, Room, Track } from "livekit-client";
+import { DisconnectReason, TrackSource } from "@livekit/protocol";
 import { meetingLocalStamp } from "@/lib/walshken/meeting-time";
 import { Icon } from "./brand";
 import { ActionForm, api, dateText, Empty, FieldInput, initials, options, Status, Table, value, type Field, type RecordRow, type ResponseData } from "./ui";
@@ -14,27 +14,65 @@ import { RecordingLiveIndicator, RecordingPolicyForm } from "./meeting-recording
 import type { RecordingCategory } from "@/lib/walshken/meeting-recording-policy";
 
 type Details={meeting:RecordRow;members:RecordRow[];externalGuests?:RecordRow[];recordings:RecordRow[];attendance:RecordRow[];host:boolean;canRecord:boolean;recordingActive:boolean;consentText:string;
-  recordingStatus:string|null;recordingBlocker:string|null;stopPending:boolean;recordingAllowed:boolean;consentRequired:boolean;canStopRecording:boolean;canRequestRecording:boolean;canDecideRecording:boolean;recordingRequest:{id:string;status:string}|null};
+  recordingStatus:string|null;recordingBlocker:string|null;stopPending:boolean;recordingAllowed:boolean;consentRequired:boolean;canStopRecording:boolean;canRequestRecording:boolean;canDecideRecording:boolean;recordingRequest:{id:string;status:string}|null;
+  canAcceptInstant?:boolean;canDeclineInstant?:boolean};
 type Access={token:string;serverUrl:string;mode:string;endsAt:string;canPublish:boolean};
 type Devices={audioEnabled:boolean;videoEnabled:boolean;audioDeviceId?:string;videoDeviceId?:string;username:string};
 const elapsed=(seconds:number)=>{const minutes=Math.floor(Math.max(0,seconds)/60);return `${Math.floor(minutes/60)}h ${minutes%60}m ${Math.floor(Math.max(0,seconds)%60)}s`;};
 const admin=(actor:Viewer)=>actor.role==="super_admin"||actor.role==="admin";
 const date=(actor:Viewer,raw:unknown)=>dateText(raw as string,true,actor.timeZone);
+function invitationStatus(row:RecordRow,clock:number){
+  if(!row.instant_invited)return "";
+  if(row.instant_response)return value(row,"instant_response");
+  if(row.cancelled_at)return "";
+  return Date.parse(value(row,"instant_invitation_expires_at"))<=clock||row.ended_at?"Missed":"Incoming";
+}
 function Modal({title,close,children}:{title:string;close:()=>void;children:ReactNode}){
   const ref=useRef<HTMLDialogElement>(null);useEffect(()=>{const node=ref.current;node?.showModal();return()=>node?.close();},[]);
   return <dialog ref={ref} className="chat-dialog call-dialog" aria-label={title} onCancel={close} onClick={e=>{if(e.target===e.currentTarget)close();}}><div className="call-dialog-content"><div className="chat-dialog-heading"><h2>{title}</h2><button type="button" className="icon-button" aria-label="Close dialog" onClick={close}><Icon name="close"/></button></div>{children}</div></dialog>;
 }
-function ConferenceStage({mode,endsAt,onError}:{mode:string;endsAt:string;onError:(message:string)=>void}){
+function ConferenceStage({mode,endsAt,onError,onLeave}:{mode:string;endsAt:string;onError:(message:string)=>void;onLeave:()=>void}){
   const room=useRoomContext(),permission=useLocalParticipantPermissions();
+  const {isCameraEnabled}=useLocalParticipant();
+  const connection=useConnectionState(room);
+  const [cameras,setCameras]=useState<MediaDeviceInfo[]>([]),[switching,setSwitching]=useState(false);
+  const connected=connection===ConnectionState.Connected;
+  const reconnecting=connection===ConnectionState.Reconnecting||connection===ConnectionState.SignalReconnecting;
   const tracks=useTracks([{source:Track.Source.Camera,withPlaceholder:true},{source:Track.Source.ScreenShare,withPlaceholder:false}],{onlySubscribed:false});
   const screen=tracks.find(track=>track.source===Track.Source.ScreenShare&&track.publication?.isSubscribed);
   useEffect(()=>{const timer=setTimeout(()=>{void room.disconnect();},Math.max(0,Date.parse(endsAt)-Date.now()));return()=>clearTimeout(timer);},[endsAt,room]);
   const sources=permission?.canPublishSources??[],publish=!!permission?.canPublish;
-  return <><RecordingLiveIndicator/><div className={`call-stage ${screen?"has-presentation":""}`}>
+  const hasCamera=mode==="Video"&&publish&&sources.includes(TrackSource.CAMERA);
+  useEffect(()=>{
+    if(!hasCamera||!isCameraEnabled||!navigator.mediaDevices)return;
+    let disposed=false;
+    async function update(){
+      try{const devices=await Room.getLocalDevices("videoinput",false);if(!disposed)setCameras(devices.filter(device=>device.deviceId&&device.deviceId!=="default"));}
+      catch{if(!disposed)setCameras([]);}
+    }
+    const media=navigator.mediaDevices;
+    void update();media.addEventListener("devicechange",update);
+    return()=>{disposed=true;media.removeEventListener("devicechange",update);};
+  },[hasCamera,isCameraEnabled]);
+  async function switchCamera(){
+    const current=room.getActiveDevice("videoinput");
+    const index=cameras.findIndex(camera=>camera.deviceId===current);
+    const next=cameras[(index+1)%cameras.length];
+    if(!next)return;
+    setSwitching(true);
+    try{if(!await room.switchActiveDevice("videoinput",next.deviceId,true))throw Error();}
+    catch{onError("Could not switch cameras. Check that the other camera is available.");}
+    finally{setSwitching(false);}
+  }
+  return <><div className="call-connection" data-state={connection} role="status"><i aria-hidden="true"/>{connected?"Connected":reconnecting?"Reconnecting…":connection===ConnectionState.Connecting?"Connecting…":"Waiting for connection…"}</div><RecordingLiveIndicator/><div className={`call-stage ${screen?"has-presentation":""}`}>
     {screen&&<FocusLayout trackRef={screen} className="call-presentation"/>}
     <GridLayout tracks={tracks.filter(track=>!screen||track!==screen)}><ParticipantTile/></GridLayout>
   </div><RoomAudioRenderer/><StartAudio label="Enable meeting audio"/>
-    <ControlBar variation="verbose" saveUserChoices={false} controls={{microphone:publish,camera:mode==="Video"&&publish,screenShare:publish&&sources.includes(TrackSource.SCREEN_SHARE),chat:false,settings:false,leave:true}} onDeviceError={({error})=>onError(error.message)}/><ConnectionStateToast/></>;
+    <div className="call-media-controls">
+      <ControlBar variation="verbose" saveUserChoices={false} controls={{microphone:publish&&sources.includes(TrackSource.MICROPHONE),camera:hasCamera,screenShare:publish&&sources.includes(TrackSource.SCREEN_SHARE),chat:false,settings:false,leave:false}} onDeviceError={({error})=>onError(error.message)}/>
+      {hasCamera&&isCameraEnabled&&cameras.length>1&&<button className="lk-button" type="button" disabled={switching||!connected} onClick={()=>void switchCamera()}><Icon name="video" size={16}/>{switching?"Switching…":"Switch camera"}</button>}
+      <button className="lk-button call-leave-button" type="button" onClick={()=>{onLeave();void room.disconnect();}}>Leave call</button>
+    </div></>;
 }
 
 function MeetingComposer({action,fields,people,finished,onTypeChange}:{
@@ -100,9 +138,10 @@ export function Calls({data,actor,refresh}:{data:ViewData;actor:Viewer;refresh:(
   const guestLinkInput=useRef<HTMLInputElement>(null);
   const [recordingPlayback,setRecordingPlayback]=useState<{recording:string;url:string}|null>(null);
   const [access,setAccess]=useState<Access|null>(null),[devices,setDevices]=useState<Devices|null>(null),[waiting,setWaiting]=useState(false),[preview,setPreview]=useState(false);
+  const [reconnect,setReconnect]=useState(false);
   const [clock,setClock]=useState(Date.now()),[confirmAction,setConfirmAction]=useState<{action:string;employee?:string;recording?:string}|null>(null);
   const [creation,setCreation]=useState({type:"Group",mode:"Video"});
-  const version=useRef(0),selected=useRef(focus),joining=useRef(false),prejoinFor=useRef("");selected.current=focus;
+  const version=useRef(0),selected=useRef(focus),joining=useRef(false),prejoinFor=useRef(""),leaving=useRef(false);selected.current=focus;
   const headerRef=useRef<HTMLHeadingElement>(null),listRef=useRef<HTMLInputElement>(null),layoutRef=useRef<HTMLDivElement>(null);
   const isAdmin=admin(actor),m=detail?.meeting;
   const load=useCallback(async()=>{
@@ -121,7 +160,7 @@ export function Calls({data,actor,refresh}:{data:ViewData;actor:Viewer;refresh:(
       if(denied){setDetail(null);setAccess(null);setWaiting(false);setRecordingPlayback(null);}
     }
   },[focus]);
-  useEffect(()=>{const id=new URLSearchParams(window.location.search).get("meeting");if(id)setFocus(id);},[]);
+  useEffect(()=>{const params=new URLSearchParams(window.location.search);const id=params.get("meeting");if(id){if(params.get("answer")==="1")prejoinFor.current=id;setFocus(id);}},[]);
   useEffect(()=>{setDetail(null);setLoadError("");setPreview(!!focus&&prejoinFor.current===focus);setWaiting(false);setRecordingPlayback(null);void load();},[focus,load]);
   useEffect(()=>{const timer=setInterval(()=>{setClock(Date.now());},m?.started_at&&!m.ended_at?1000:5000);return()=>clearInterval(timer);},[m?.started_at,m?.ended_at]);
   useEffect(()=>{const timer=setInterval(()=>{if(document.visibilityState==="visible"){refresh();void load();}},5000);const onFocus=()=>{refresh();void load();};window.addEventListener("focus",onFocus);return()=>{clearInterval(timer);window.removeEventListener("focus",onFocus);};},[refresh,load]);
@@ -130,16 +169,17 @@ export function Calls({data,actor,refresh}:{data:ViewData;actor:Viewer;refresh:(
   const join=useCallback(async()=>{
     if(!focus||joining.current)return;joining.current=true;setBusy(true);setError("");
     try{const result=await api("calls/join",{id:focus});if(selected.current!==focus)return;
-      if(result.waiting){setWaiting(true);setNotice(result.message);}else{setAccess(result as Access);setWaiting(false);setPreview(false);setNotice("");}await load();refresh();
+      if(result.waiting){setWaiting(true);setNotice(result.message);}else{leaving.current=false;setAccess(result as Access);setWaiting(false);setPreview(false);setReconnect(false);setNotice("");}await load();refresh();
     }catch(e){setError(e instanceof Error?e.message:"Unable to join the meeting.");setWaiting(false);}finally{joining.current=false;setBusy(false);}
   },[focus,load,refresh]);
   useEffect(()=>{if(waiting&&ownMember?.admitted_at&&!access)void join();},[waiting,ownMember?.admitted_at,access,join]);
   function select(id:string,openDeviceCheck=false){
     if(access)return;
     prejoinFor.current=openDeviceCheck?id:"";
-    setFocus(id);setError("");setNotice("");setDevices(null);
+    setFocus(id);setError("");setNotice("");setDevices(null);setReconnect(false);
     const url=new URL(window.location.href);
     if(id)url.searchParams.set("meeting",id);else url.searchParams.delete("meeting");
+    url.searchParams.delete("answer");
     window.history.replaceState(null,"",url);
     if(layoutRef.current&&layoutRef.current.clientWidth<=740)requestAnimationFrame(()=>{
       const control=id?headerRef.current:listRef.current;
@@ -151,7 +191,8 @@ export function Calls({data,actor,refresh}:{data:ViewData;actor:Viewer;refresh:(
     if(busy)return;setBusy(true);setError("");setNotice("");
     try{
       const result=await api(`calls/${action}`,{id:focus,...extra});
-      setNotice(result.message??(result.url?"Recording access authorized.":"Saved."));
+      setNotice(result.message??(action==="leave"?"You left the call.":result.url?"Recording access authorized.":"Saved."));
+      if(action==="accept")setPreview(true);
       if(result.url){
         if(action==="play-recording")setRecordingPlayback({recording:String(extra.recording),url:result.url});
         else{const link=document.createElement("a");link.href=result.url;link.rel="noreferrer";link.click();}
@@ -198,12 +239,16 @@ export function Calls({data,actor,refresh}:{data:ViewData;actor:Viewer;refresh:(
     {name:"waiting",label:"Waiting room",options:[["0","Invited people join directly"],["1","A host admits invited people"]],value:"0",required:true},
     {name:"screenSharing",label:"Screen sharing",options:[["Everyone","All permitted participants"],["Host","Hosts only"],["Disabled","Disabled"]],value:"Everyone",required:true},
     ...(allowRecording&&data.recordingStorage?[{name:"recording",label:"Optional recording",options:[["0","Off"],["1","Available under workspace policy"]],value:"0",required:true} as Field]:[])];
-  const rows=(data.rows??[]).filter(row=>value(row,"title").toLowerCase().includes(search.toLowerCase())&&(tab==="Past"?!!row.cancelled_at||!!row.ended_at||Date.parse(value(row,"ends_at"))<=clock:!row.cancelled_at&&!row.ended_at&&Date.parse(value(row,"ends_at"))>clock));
+  const rows=(data.rows??[]).filter(row=>{
+    const past=!!row.cancelled_at||!!row.ended_at||Date.parse(value(row,"ends_at"))<=clock||["Missed","Declined"].includes(invitationStatus(row,clock));
+    return value(row,"title").toLowerCase().includes(search.toLowerCase())&&past===(tab==="Past");
+  });
   const open=!!m&&!m.ended_at&&!m.cancelled_at&&Date.parse(value(m,"ends_at"))>clock;
-  const canJoin=open&&Date.parse(value(m,"starts_at"))-900000<=clock;
+  const response=m?invitationStatus(m,clock):"";
+  const canJoin=open&&(!m.instant_invited||response==="Accepted")&&Date.parse(value(m,"starts_at"))-900000<=clock;
   const duration=m?.started_at?elapsed(((m.ended_at?Date.parse(value(m,"ended_at")):clock)-Date.parse(value(m,"started_at")))/1000):"Not started";
   const waitingMembers=(detail?.members??[]).filter(member=>member.requested_at&&!member.admitted_at&&!member.removed_at);
-  const invitees=(data.staff??[]).filter(person=>!detail?.members.some(member=>member.id===person.id&&!member.removed_at));
+  const invitees=(data.staff??[]).filter(person=>!detail?.members.some(member=>member.id===person.id&&!member.removed_at&&!!m&&!['Declined','Missed'].includes(invitationStatus({...member,instant_invitation_expires_at:m.instant_invitation_expires_at},clock))));
   const connected=(detail?.members.filter(member=>member.connected&&!member.removed_at).length??0)+(detail?.externalGuests?.filter(guest=>guest.connected&&!guest.revoked_at).length??0);
   const organizer=detail?.members.find(person=>person.id===m?.organizer_id)?.name;
   const ownConsent=ownMember?.recording_consent;
@@ -222,7 +267,7 @@ export function Calls({data,actor,refresh}:{data:ViewData;actor:Viewer;refresh:(
     <div ref={layoutRef} className={`calls-layout ${access?"in-call":""}`} data-pane={focus?"detail":"list"}>
       {!access&&<aside className="calls-list" aria-label="Meeting list"><div className="calls-list-heading"><h3>Your meetings</h3><div className="chat-tabs" role="group" aria-label="Meeting schedule">{["Upcoming","Past"].map(label=><button key={label} type="button" aria-pressed={tab===label} onClick={()=>setTab(label)}>{label}</button>)}</div>
         <label className="chat-find"><Icon name="search" size={17}/><span className="sr-only">Find a meeting</span><input ref={listRef} type="search" value={search} onChange={e=>setSearch(e.target.value)} placeholder="Find a meeting" maxLength={100}/></label></div>
-        <div className="calls-meeting-list">{rows.map(row=><button className={`call-card ${focus===row.id?"selected":""}`} aria-current={focus===row.id?"true":undefined} key={value(row,"id")} type="button" onClick={()=>select(value(row,"id"))}><span className="icon-tile"><Icon name={row.mode==="Audio"?"phone":"video"} size={19}/></span><span className="call-card-label"><strong>{row.title}</strong><small>{date(actor,row.starts_at)}</small><span>{row.organizer} · {row.mode}</span></span><Icon name="next" size={16}/></button>)}</div>
+        <div className="calls-meeting-list">{rows.map(row=>{const state=invitationStatus(row,clock)||value(row,"end_reason");return <button className={`call-card ${focus===row.id?"selected":""}`} aria-current={focus===row.id?"true":undefined} key={value(row,"id")} type="button" onClick={()=>select(value(row,"id"))}><span className="icon-tile"><Icon name={row.mode==="Audio"?"phone":"video"} size={19}/></span><span className="call-card-label"><strong>{row.title}</strong><small>{date(actor,row.starts_at)}</small><span>{row.organizer} · {row.mode}{state?` · ${state}`:""}</span></span><Icon name="next" size={16}/></button>;})}</div>
         {!rows.length&&<Empty icon="calendar" title={search?"No meetings found":`No ${tab.toLowerCase()} meetings`} body={tab==="Upcoming"?"Schedule a meeting or start a call with your team.":"Completed and cancelled meetings will appear here."}/>}
         {(actor.role==="super_admin"||data.guestInvites?.canConfigure||data.recordingSettings)&&<div className="calls-policies">
           {(actor.role==="super_admin"||data.guestInvites?.canConfigure)&&<button className="calls-policy" type="button" onClick={()=>setDialog("policy")}><Icon name="shield" size={17}/>{managedRecording?"External guest policy":"Calling and recording policy"}<Icon name="next" size={15}/></button>}
@@ -233,7 +278,7 @@ export function Calls({data,actor,refresh}:{data:ViewData;actor:Viewer;refresh:(
         {!!focus&&!access&&<button className="calls-mobile-back" type="button" onClick={()=>select("")}><Icon name="left" size={17}/>Your meetings</button>}
         {loadError&&<div className="call-sync-alert" role="status"><Icon name="alert" size={16}/><span>{m?"Meeting details may be out of date. ":""}{loadError}</span><button className="text-link" type="button" onClick={()=>void load()}>Retry</button></div>}
         {!m?<div className="call-welcome"><span className="call-welcome-art"><Icon name="video" size={40}/><i><Icon name="shield" size={20}/></i></span><h3 ref={headerRef} tabIndex={-1}>{focus?loadError?"Meeting unavailable":"Opening meeting…":"Select a meeting"}</h3>{!focus&&<p>Open a meeting to see the schedule, check your devices, or review its attendance and recordings.</p>}</div>:<>
-          <header className="call-detail-heading"><div><div className="row-actions"><Status>{m.cancelled_at?"Cancelled":!open?"Ended":access?"In call":m.started_at?"Live meeting":"Scheduled"}</Status><span>{m.mode} · {m.waiting_room?"Waiting room on":"Invited access"}</span></div><h3 ref={headerRef} tabIndex={-1}>{m.title}</h3><p>{date(actor,m.starts_at)}{organizer?` · Hosted by ${m.organizer_id===actor.id?"you":organizer}`:""}</p></div><button className="btn btn-outline btn-small" type="button" onClick={()=>void copyLink(focus)}><Icon name="external" size={16}/>Copy staff link</button></header>
+          <header className="call-detail-heading"><div><div className="row-actions"><Status>{m.cancelled_at?"Cancelled":!open?value(m,"end_reason")==="No answer"?"No answer":"Ended":access?"In call":m.started_at?"Live meeting":m.instant_invitation_expires_at?"Instant call":"Scheduled"}</Status><span>{m.mode} · {m.waiting_room?"Waiting room on":"Invited access"}</span></div><h3 ref={headerRef} tabIndex={-1}>{m.title}</h3><p>{date(actor,m.starts_at)}{organizer?` · Hosted by ${m.organizer_id===actor.id?"you":organizer}`:""}</p></div><button className="btn btn-outline btn-small" type="button" onClick={()=>void copyLink(focus)}><Icon name="external" size={16}/>Copy staff link</button></header>
           {enableInvites&&!!m.guest_description&&<p className="call-message">{m.guest_description}</p>}
           {enableInvites&&!!m.guest_instructions&&<p className="call-message">{m.guest_instructions}</p>}
           <div className="call-summary"><span><Icon name="clock" size={16}/>{duration}</span><span><Icon name="users" size={16}/>{connected} connected</span><span><Icon name="lock" size={16}/>{m.locked_at?"Locked":"Invited participants only"}</span>{detail?.recordingActive&&<strong className="recording-indicator" role="status"><i/>{detail.stopPending||detail.recordingStatus==="Stopping"?"Recording stop pending":detail.recordingStatus==="Starting"?"Recording starting":"Recording"}</strong>}</div>
@@ -243,16 +288,32 @@ export function Calls({data,actor,refresh}:{data:ViewData;actor:Viewer;refresh:(
             {detail?.recordingAllowed&&<p>{detail.consentText}</p>}
             {consentActions}
           </section>}
-          {access?<div className="call-live" data-lk-theme="default"><LiveKitRoom serverUrl={access.serverUrl} token={access.token} audio={access.canPublish&&devices?.audioEnabled?{deviceId:devices.audioDeviceId}:false} video={access.canPublish&&access.mode==="Video"&&devices?.videoEnabled?{deviceId:devices.videoDeviceId}:false} options={{adaptiveStream:true,dynacast:true}} onDisconnected={()=>{setAccess(null);setNotice("You left the call.");refresh();void load();}} onError={e=>setError(e.message)} onMediaDeviceFailure={()=>setError("Camera or microphone access failed. Check your browser permissions and selected device.")}>
-            <ConferenceStage mode={access.mode} endsAt={access.endsAt} onError={setError}/>
+          {!access&&["Incoming","Declined","Missed"].includes(response)&&<section className="call-join-area" aria-label="Call invitation">
+            <p className="call-message" role="status">{response==="Incoming"?"Respond to this invitation before joining.":response==="Declined"?"You declined this call.":"You missed this call. Ask the host for a new invitation to join."}</p>
+            {response==="Incoming"&&<div className="row-actions">
+              {detail?.canAcceptInstant&&<button className="btn btn-blue btn-small" type="button" disabled={busy} onClick={()=>void act("accept")}>Accept call</button>}
+              {detail?.canDeclineInstant&&<button className="btn btn-outline btn-small" type="button" disabled={busy} onClick={()=>void act("decline")}>Decline</button>}
+            </div>}
+          </section>}
+          {access?<div className="call-live" data-lk-theme="default" data-live-staff-call><LiveKitRoom serverUrl={access.serverUrl} token={access.token} audio={access.canPublish&&devices?.audioEnabled?{deviceId:devices.audioDeviceId}:false} video={access.canPublish&&access.mode==="Video"&&devices?.videoEnabled?{deviceId:devices.videoDeviceId}:false} options={{adaptiveStream:true,dynacast:true}} onDisconnected={reason=>{
+            if(selected.current!==focus)return;
+            setAccess(null);
+            const atEnd=Date.parse(access.endsAt)<=Date.now()||reason===DisconnectReason.ROOM_CLOSED||reason===DisconnectReason.ROOM_DELETED;
+            const removed=reason===DisconnectReason.PARTICIPANT_REMOVED||reason===DisconnectReason.DUPLICATE_IDENTITY;
+            const lost=!leaving.current&&!atEnd&&!removed&&reason!==DisconnectReason.CLIENT_INITIATED;
+            setReconnect(lost);
+            setNotice(lost?"Your connection ended. You can rejoin while the meeting is open.":atEnd?"This call has ended.":removed?"Your connection to this call was closed.":"You left the call.");
+            refresh();void load();
+          }} onError={()=>{setAccess(null);setReconnect(true);setError("Could not connect to the call. Check your connection and try again.");}} onMediaDeviceFailure={()=>setError("Camera or microphone access failed. Check your browser permissions and selected device.")}>
+            <ConferenceStage mode={access.mode} endsAt={access.endsAt} onError={setError} onLeave={()=>{leaving.current=true;void act("leave");}}/>
           </LiveKitRoom></div>:canJoin&&data.provider?<div className="call-join-area">
             {waiting?<div className="call-waiting"><span className="icon-tile"><Icon name="clock" size={24}/></span><h4>Waiting for your host</h4><p>Your request was sent. You’ll join automatically after admission.</p><button className="btn btn-outline btn-small" type="button" onClick={()=>{setWaiting(false);void act("withdraw-request");}}>Stay outside the call</button></div>:<>
-              {preview?<div className={`call-prejoin ${m.mode==="Audio"?"audio":""}`} data-lk-theme="default"><PreJoin defaults={{username:actor.name,audioEnabled:true,videoEnabled:m.mode==="Video"}} persistUserChoices={false} joinLabel={busy?"Joining…":"Join meeting"} onError={e=>setError(e.message)} onValidate={()=>!busy} onSubmit={choices=>{setDevices(choices);void join();}}/></div>:<button className="btn btn-blue" type="button" disabled={busy} onClick={()=>setPreview(true)}><Icon name={m.mode==="Audio"?"phone":"video"} size={18}/>{m.waiting_room&&!detail?.host&&!ownMember?.admitted_at?"Check devices and request entry":"Check devices and join"}</button>}
+              {preview?<div className={`call-prejoin ${m.mode==="Audio"?"audio":""}`} data-lk-theme="default"><PreJoin defaults={{username:actor.name,audioEnabled:devices?.audioEnabled??true,videoEnabled:devices?.videoEnabled??m.mode==="Video",audioDeviceId:devices?.audioDeviceId,videoDeviceId:devices?.videoDeviceId}} persistUserChoices={false} joinLabel={busy?"Joining…":reconnect?"Rejoin meeting":"Join meeting"} onError={e=>setError(e.message)} onValidate={()=>!busy} onSubmit={choices=>{setDevices(choices);void join();}}/></div>:<button className="btn btn-blue" type="button" disabled={busy} onClick={()=>setPreview(true)}><Icon name={m.mode==="Audio"?"phone":"video"} size={18}/>{reconnect?"Check devices and rejoin":m.waiting_room&&!detail?.host&&!ownMember?.admitted_at?"Check devices and request entry":"Check devices and join"}</button>}
             </>}
-          </div>:!access&&open&&data.provider&&<p className="call-message">Joining opens 15 minutes before the scheduled start.</p>}
+          </div>:!access&&open&&data.provider&&!response&&<p className="call-message">Joining opens 15 minutes before the scheduled start.</p>}
           {access&&canRespondToRecording&&<section className="call-consent call-live-consent" aria-label="Recording consent"><div className="call-consent-heading"><strong><Icon name="shield" size={18}/>Recording consent</strong><Status>{ownConsent===1?"Consent given":ownConsent===0?"Declined":"No response"}</Status></div>{consentActions}</section>}
           {detail?.host&&open&&<div className="call-host-controls"><strong>Host controls</strong><div className="row-actions"><button className="btn btn-outline btn-small" type="button" disabled={busy} onClick={()=>void act("lock",{locked:m.locked_at?"0":"1"})}><Icon name="lock" size={15}/>{m.locked_at?"Unlock":"Lock joins"}</button><button className="btn btn-outline btn-small" type="button" disabled={detail.recordingActive} onClick={()=>setDialog("invite")}>Invite people</button>
-            {enableInvites&&!m.started_at&&<button className="btn btn-outline btn-small" type="button" onClick={()=>setDialog("reschedule")}>Reschedule</button>}
+            {enableInvites&&!m.started_at&&!m.instant_invitation_expires_at&&<button className="btn btn-outline btn-small" type="button" onClick={()=>setDialog("reschedule")}>Reschedule</button>}
             <button className="btn btn-danger btn-small" type="button" disabled={busy} onClick={()=>setConfirmAction({action:m.started_at?"end":"cancel"})}>{m.started_at?"End for everyone":"Cancel meeting"}</button></div></div>}
           {enableInvites&&!!detail?.externalGuests?.length&&<details className="call-section" open={!access}>
             <summary>External guests · {detail.externalGuests.filter(guest=>!guest.revoked_at).length}</summary>
@@ -276,8 +337,8 @@ export function Calls({data,actor,refresh}:{data:ViewData;actor:Viewer;refresh:(
             </div>)}</div>
           </details>}
           {waitingMembers.length>0&&detail?.host&&open&&<section className="call-waiting-list"><h4>Waiting room · {waitingMembers.length}</h4>{waitingMembers.map(person=><div className="call-person" key={value(person,"id")}><span className="chat-avatar person">{initials(value(person,"name"))}</span><strong>{person.name}</strong><div className="row-actions"><button className="btn btn-blue btn-small" type="button" disabled={busy||!!m.locked_at} onClick={()=>void act("admit",{employee:person.id})}>Admit</button><button className="btn btn-danger btn-small" type="button" disabled={busy} onClick={()=>setConfirmAction({action:"deny",employee:value(person,"id")})}>Deny</button></div></div>)}</section>}
-          <details className="call-section" open={!access}><summary><Icon name="users" size={17}/>Participants <span>{detail?.members.filter(person=>!person.removed_at).length}</span></summary><div className="call-people">{detail?.members.filter(person=>!person.removed_at).map(person=><div className="call-person" key={value(person,"id")}><span className="chat-avatar person">{initials(value(person,"name"))}</span><div className="call-person-name"><strong>{person.name}{person.id===actor.id?" (you)":""}</strong><small>{person.id===m.organizer_id?"Organizer":person.co_host?"Co-host":person.role==="guest"?"External guest":"Participant"}{person.connected?" · Connected":""}{!!m.recording_enabled&&(detail.host||isAdmin||person.id===actor.id)?person.recording_consent===1?" · Consent given":person.recording_consent===0?" · Recording declined":" · No consent response":""}</small></div>
-            {detail.host&&open&&person.id!==actor.id&&person.id!==m.organizer_id&&(!person.co_host||m.organizer_id===actor.id)&&<div className="row-actions">{!!person.connected&&<button className="text-link" type="button" disabled={busy} onClick={()=>void act("mute",{employee:person.id})}>Mute mic</button>}<button className="text-link" type="button" onClick={()=>setDialog(`permissions:${person.id}`)}>Permissions</button><button className="text-link danger" type="button" onClick={()=>setConfirmAction({action:"remove",employee:value(person,"id")})}>Remove</button></div>}</div>)}</div></details>
+          <details className="call-section" open={!access}><summary><Icon name="users" size={17}/>Participants <span>{detail?.members.filter(person=>!person.removed_at).length}</span></summary><div className="call-people">{detail?.members.filter(person=>!person.removed_at).map(person=>{const state=invitationStatus({...person,instant_invitation_expires_at:m.instant_invitation_expires_at},clock);return <div className="call-person" key={value(person,"id")}><span className="chat-avatar person">{initials(value(person,"name"))}</span><div className="call-person-name"><strong>{person.name}{person.id===actor.id?" (you)":""}</strong><small>{person.id===m.organizer_id?"Organizer":person.co_host?"Co-host":person.role==="guest"?"External guest":"Participant"}{person.connected?" · Connected":state?` · ${state}`:""}{!!m.recording_enabled&&(detail.host||isAdmin||person.id===actor.id)?person.recording_consent===1?" · Consent given":person.recording_consent===0?" · Recording declined":" · No consent response":""}</small></div>
+            {detail.host&&open&&person.id!==actor.id&&person.id!==m.organizer_id&&(!person.co_host||m.organizer_id===actor.id)&&<div className="row-actions">{!!person.connected&&<button className="text-link" type="button" disabled={busy} onClick={()=>void act("mute",{employee:person.id})}>Mute mic</button>}<button className="text-link" type="button" onClick={()=>setDialog(`permissions:${person.id}`)}>Permissions</button><button className="text-link danger" type="button" onClick={()=>setConfirmAction({action:"remove",employee:value(person,"id")})}>Remove</button></div>}</div>;})}</div></details>
           {!!m.recording_enabled&&<section className="call-section call-recording-panel">
             <h4><Icon name="video" size={17}/>Meeting recording</h4>
             <p>{detail?.recordingAllowed?`Recordings are kept for ${m.recording_retention_days} days. Authorized hosts and administrators can open them.`:"Workspace policy currently blocks new recordings for this meeting."}</p>

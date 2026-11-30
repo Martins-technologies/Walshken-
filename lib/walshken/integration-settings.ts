@@ -1,9 +1,11 @@
 import {all,decryptSettings,fail,one,type Db,type Row} from './server';
+import {sharedResendEnvironment} from './resend';
 
 const serverProviders=new Set(['livekit','recording-storage','document-storage-review','client-document-storage']);
 function serverSettings():Record<string,Record<string,string>>{
  const raw=process.env.WALSHKEN_SERVER_INTEGRATIONS;
- if(!raw)return {};
+ const resend=sharedResendEnvironment();
+ if(!raw)return resend?{resend}:{};
  let values:unknown;try{values=JSON.parse(raw);}catch{return fail(503,'Server integration configuration is invalid.');}
  if(!values||typeof values!=='object'||Array.isArray(values))return fail(503,'Server integration configuration is invalid.');
  const result:Record<string,Record<string,string>>={};
@@ -11,7 +13,7 @@ function serverSettings():Record<string,Record<string,string>>{
   if(!serverProviders.has(key)||!value||typeof value!=='object'||Array.isArray(value)||Object.values(value).some(v=>typeof v!=='string'))return fail(503,'Server integration configuration is invalid.');
   result[key]=value as Record<string,string>;
  }
- return result;
+ return resend?{...result,resend}:result;
 }
 export async function integrationSettings(db:Db,key:string,requireEnabled=true){
  const saved=await one<{configuration:string;enabled:number}>(db,'SELECT configuration,enabled FROM integrations WHERE id=?',key);

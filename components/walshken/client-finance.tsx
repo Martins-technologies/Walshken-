@@ -2,8 +2,8 @@
 
 import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
 import {
-  ArrowUpRight, CheckCircle2, ChevronRight, CreditCard, Download, FileCheck2, FileText,
-  LockKeyhole, Plus, Receipt, RefreshCw, Trash2, X,
+  ArrowRight, ArrowUpRight, CalendarDays, CheckCircle2, ChevronRight, CreditCard, Download, FileCheck2, FileText,
+  LockKeyhole, PenLine, Plus, Receipt, RefreshCw, ShieldCheck, Trash2, X,
 } from "lucide-react";
 import { dateText } from "./ui";
 import styles from "./client-finance.module.css";
@@ -149,44 +149,52 @@ function Empty({ title, body, textIcon }: { title: string; body: string; textIco
   </div>;
 }
 
-function Frame({ children, label, count, action }: { children: ReactNode; label: string; count?: number; action?: ReactNode }) {
+function Frame({ children, label, count, action, description }: {
+  children: ReactNode; label: string; count?: number; action?: ReactNode; description?: string;
+}) {
   const heading = useId();
   return <section className={styles.frame} aria-labelledby={heading}>
     <header className={styles.frameHeader}>
-      <div className={styles.heading}>{<h2 id={heading}>{label}</h2>}{count !== undefined && <span>{count}</span>}</div>
+      <div>
+        <div className={styles.heading}><h2 id={heading}>{label}</h2>{count !== undefined && <span>{count}</span>}</div>
+        {description && <p className={styles.frameDescription}>{description}</p>}
+      </div>
       {action}
     </header>
     {children}
   </section>;
 }
 
-function Dialog({ title, children, close }: { title: string; children: ReactNode; close: () => void }) {
+function Dialog({ title, children, close, clientLabel, masked = false }: { title: string; children: ReactNode; close: () => void; clientLabel?: string; masked?: boolean }) {
   const modal = useRef<HTMLDialogElement>(null);
   const id = useId();
   useEffect(() => {
     const node = modal.current;
-    if (!node) return;
+    if (!node || masked) return;
     node.showModal();
     return () => { if (node.open) node.close(); };
-  }, []);
-  return <dialog ref={modal} className={styles.dialog} aria-labelledby={id} onCancel={event => { event.preventDefault(); close(); }}>
-    <header className={styles.dialogHeader}><h2 id={id}>{title}</h2>
+  }, [masked]);
+  return <dialog ref={modal} className={`${styles.dialog}${clientLabel ? " " + styles.clientDialog : ""}`}
+    aria-labelledby={id} onCancel={event => { event.preventDefault(); close(); }}>
+    <header className={styles.dialogHeader}><div>{clientLabel && <p className={styles.documentType}>{clientLabel}</p>}<h2 id={id}>{title}</h2></div>
       <button type="button" className={styles.iconButton} aria-label="Close dialog" onClick={close}><X size={21}/></button>
     </header>
     <div className={styles.dialogBody}>{children}</div>
   </dialog>;
 }
 
-function InvoiceBreakdown({ invoice }: { invoice: Invoice }) {
+function InvoiceBreakdown({ invoice, client = false }: { invoice: Invoice; client?: boolean }) {
   return <>
-    <div className={styles.invoiceMeta}>
-      <div><strong>{invoice.issuer_name}</strong><p className={styles.bodyText}>{invoice.issuer_address}</p>
+    <div className={`${styles.invoiceMeta}${client ? " " + styles.documentMetadata : ""}`}>
+      <div>{client && <p className={styles.figureLabel}>Issued by</p>}<strong>{invoice.issuer_name}</strong><p className={styles.bodyText}>{invoice.issuer_address}</p>
         {invoice.issuer_tax_number && <small>Tax registration {invoice.issuer_tax_number}</small>}
       </div>
-      <dl><div><dt>Case</dt><dd>{invoice.case_reference}</dd></div>
+      <dl>{client && <div><dt>Status</dt><dd><Status value={invoice.status === "Open" && invoice.paid_minor ? "Partially paid" : invoice.status}/></dd></div>}
+        <div><dt>Case</dt><dd>{invoice.case_reference}</dd></div>
         {invoice.issue_on && <div><dt>Issued</dt><dd>{dateText(invoice.issue_on)}</dd></div>}
         <div><dt>Due</dt><dd>{dateText(invoice.due_on)}</dd></div></dl>
     </div>
+    {client && <h3>Invoice line items</h3>}
     <ul className={styles.breakdown} aria-label="Invoice line items">
       {invoice.items.map((item, index) => <li key={index}>
         <div><strong>{item.description}</strong><small>{item.quantity} × {amount(item.unit_minor, invoice.currency)}
@@ -232,9 +240,13 @@ function InvoiceList({ invoices, empty, select, actions }: {
   </ul>;
 }
 
-function PaymentHistory({ payments, caseId, refresh, reconcile }: { payments: Payment[]; caseId?: string; refresh: () => void; reconcile?: (payment: Payment) => void }) {
+function PaymentHistory({ payments, caseId, refresh, reconcile }: {
+  payments: Payment[]; caseId?: string; refresh: () => void; reconcile?: (payment: Payment) => void;
+}) {
+  const client = !caseId;
   return <Frame label="Payment history" count={payments.length} action={payments.some(payment => /^(Creating|Pending|Processing)$/.test(payment.status)) &&
-    <button type="button" className={styles.link} onClick={refresh}><RefreshCw size={15}/>Refresh status</button>}>
+    <button type="button" className={styles.link} onClick={refresh}><RefreshCw size={15}/>Refresh status</button>}
+    description={client ? "Review transactions and download receipts for verified payments." : undefined}>
     {!payments.length ? <Empty title="No payment activity" body="Records from secure checkout will appear here."/> :
       <ul className={styles.records} aria-label="Payments">
         {payments.map(payment => <li className={styles.record} key={payment.id}>
@@ -243,6 +255,8 @@ function PaymentHistory({ payments, caseId, refresh, reconcile }: { payments: Pa
             <strong>{payment.invoice_number}</strong>
             <p>{dateText(payment.confirmed_at || payment.created_at, true)}{payment.sandbox ? " · Test transaction" : ""}</p>
             {payment.provider_reference && <small className={styles.reference}>Reference {payment.provider_reference}</small>}
+            {client && payment.status === "Failed" && <small className={styles.paymentFailure}>The payment was unsuccessful. Check the invoice for available payment options.</small>}
+            {client && payment.status === "Expired" && <small className={styles.paymentFailure}>The checkout link expired. Open the invoice to start again.</small>}
           </div>
           <div className={styles.recordAmount}><strong>{amount(payment.amount_minor, payment.currency)}</strong><Status value={payment.status}/></div>
           {payment.status === "Paid" && payment.receipt_number && <div className={styles.rowActions}>
@@ -274,10 +288,16 @@ function AgreementList({ agreements, select, actions }: {
   </ul>;
 }
 
-function AgreementTerms({ agreement }: { agreement: Agreement }) {
+function AgreementTerms({ agreement, client = false }: { agreement: Agreement; client?: boolean }) {
   return <>
-    <div className={styles.agreementInfo}>
-      <p>{agreement.issuer_name} · Version {agreement.version} · {agreement.case_reference}</p><Status value={agreement.status}/>
+    <div className={`${styles.agreementInfo}${client ? " " + styles.documentMetadata : ""}`}>
+      {client ? <dl className={styles.agreementMetadata}>
+        <div><dt>Issued by</dt><dd>{agreement.issuer_name}</dd></div>
+        <div><dt>Case</dt><dd>{agreement.case_reference}</dd></div>
+        <div><dt>Version</dt><dd>{agreement.version}</dd></div>
+        {agreement.published_at && <div><dt>Issued</dt><dd>{dateText(agreement.published_at)}</dd></div>}
+      </dl> : <p>{agreement.issuer_name} · Version {agreement.version} · {agreement.case_reference}</p>}
+      <Status value={agreement.status}/>
     </div>
     <div className={styles.terms}>
       <h3>Terms and conditions</h3><p className={styles.bodyText}>{agreement.terms}</p>
@@ -295,9 +315,12 @@ function AgreementResponse({ agreement, busy, answer }: {
   answer: (data: Record<string, unknown>, before: () => Promise<unknown>) => Promise<RequestResult | undefined>;
 }) {
   const [response, setResponse] = useState<"sign" | "decline">();
-  if (!response) return <div className={styles.actionBar}>
-    <button type="button" className="btn btn-blue" onClick={() => setResponse("sign")}>Review and sign</button>
-    <button type="button" className="btn btn-outline" onClick={() => setResponse("decline")}>Decline agreement</button>
+  if (!response) return <div className={styles.signaturePanel}>
+    <div className={styles.signatureHeading}><PenLine aria-hidden="true" size={20}/><div><h3>Respond to this agreement</h3><p>Review the terms and confirm your decision with your account password.</p></div></div>
+    <div className={styles.actionBar}>
+      <button type="button" className="btn btn-blue" onClick={() => setResponse("sign")}>Review and sign <ArrowRight size={16}/></button>
+      <button type="button" className="btn btn-outline" onClick={() => setResponse("decline")}>Decline agreement</button>
+    </div>
   </div>;
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -313,8 +336,11 @@ function AgreementResponse({ agreement, busy, answer }: {
     }, () => fetchFinance("/api/customer/reauthenticate", { password }));
     if (!result) passwordInput?.focus();
   }
-  return <form method="post" className={styles.form} onSubmit={submit} aria-busy={busy}>
-    <h3>{response === "sign" ? "Provide your electronic signature" : "Confirm your decision"}</h3>
+  return <form method="post" className={`${styles.form} ${styles.signaturePanel}`} onSubmit={submit} aria-busy={busy}>
+    <div className={styles.signatureHeading}><LockKeyhole size={19} aria-hidden="true"/><div>
+      <h3>{response === "sign" ? "Provide your electronic signature" : "Confirm your decision"}</h3>
+      <p>Enter the name and password associated with your verified Walshken account.</p>
+    </div></div>
     <div className={styles.fields}>
       <label>Name on your verified account<input name="name" autoComplete="name" minLength={2} maxLength={160} required/></label>
       <label>Account password<input name="password" type="password" autoComplete="current-password" maxLength={160} required/></label>
@@ -362,7 +388,73 @@ function PayInvoiceOptions({ invoice, busy, pay }: {
   </div>;
 }
 
-export function ClientFinance({ section }: { section: "payments" | "agreements" }) {
+function BalanceOverview({ data }: { data: FinanceData }) {
+  const balances = new Map<string, number>();
+  const due = data.invoices.filter(invoice => invoice.status === "Open" && invoice.balance_minor > 0);
+  for (const invoice of data.invoices) {
+    if ((invoice.status === "Open" || invoice.status === "Processing") && invoice.balance_minor > 0) {
+      balances.set(invoice.currency, (balances.get(invoice.currency) || 0) + invoice.balance_minor);
+    }
+  }
+  const upcoming = due.filter(invoice => !invoice.payment_blocked).map(invoice => {
+    const installment = invoice.payment_plan.installments.find(item => item.balance_minor > 0);
+    return { date: installment?.due_on ?? invoice.due_on, minor: installment?.balance_minor ?? invoice.balance_minor,
+      currency: invoice.currency, invoiceNumber: invoice.invoice_number };
+  }).sort((left, right) => left.date.localeCompare(right.date))[0];
+  const status = due.length ? `${due.length} ${due.length === 1 ? "invoice" : "invoices"} awaiting payment`
+    : balances.size ? "Payment confirmation pending" : "No open balance on your account";
+  return <section className={styles.ledgerOverview} aria-label="Outstanding balances">
+    <div className={styles.balancePanel}>
+      <div className={styles.balanceLabel}><CreditCard size={19} aria-hidden="true"/><h2>Outstanding balance</h2></div>
+      {balances.size ? <ul aria-label="Balances by currency">
+        {[...balances].map(([currency, total]) => <li key={currency}>{amount(total, currency)}</li>)}
+      </ul> : <strong className={styles.balanceValue}>No balance due</strong>}
+      <p>{status}</p>
+    </div>
+    <div className={styles.collectionDetails}>
+      {upcoming && <div className={styles.detailItem}>
+        <span className={styles.tile}><CalendarDays size={19} aria-hidden="true"/></span>
+        <div><h3>Next payment due</h3><p>{dateText(upcoming.date)} · <strong>{amount(upcoming.minor, upcoming.currency)}</strong></p>
+          <small>{upcoming.invoiceNumber}</small></div>
+      </div>}
+      <div className={styles.detailItem}>
+        <span className={styles.tile}><ShieldCheck size={19} aria-hidden="true"/></span>
+        <div><h3>Online checkout</h3>
+          <p>{data.checkoutMode === "unconfigured" ? "Currently unavailable" : "Card payment through Stripe"}</p>
+          {data.checkoutMode === "sandbox" && <small>Test mode</small>}
+        </div>
+      </div>
+    </div>
+  </section>;
+}
+
+function ClientAgreementList({ agreements, open }: { agreements: Agreement[]; open: (agreement: Agreement) => void }) {
+  if (!agreements.length) return <Empty textIcon title="No agreements yet"
+    body="When Walshken issues an agreement, you can review it and respond here."/>;
+  return <ul className={styles.agreementCards} aria-label="Case agreements">
+    {agreements.map(agreement => <li key={agreement.id} className={styles.agreementCard}>
+      <div className={styles.agreementCardHeader}>
+        <span className={styles.tile}><FileCheck2 size={21} aria-hidden="true"/></span>
+        <Status value={agreement.status}/>
+      </div>
+      <div className={styles.agreementCardTitle}>
+        <h3>{agreement.title}</h3>
+        <p>{agreement.case_reference} · Version {agreement.version}</p>
+      </div>
+      {agreement.published_at && <p className={styles.agreementCardDate}>
+        {agreement.status === "Signed" && agreement.responded_at ? "Signed " + dateText(agreement.responded_at) : "Issued " + dateText(agreement.published_at)}
+      </p>}
+      <div className={styles.agreementCardActions}>
+        <button type="button" className="btn btn-outline btn-small" onClick={() => open(agreement)}>
+          {agreement.status === "Issued" ? "Review agreement" : "View agreement"}<ChevronRight size={15} aria-hidden="true"/>
+        </button>
+        {agreement.status === "Signed" && <PdfLink kind="agreement" id={agreement.id} text="Download signed copy"/>}
+      </div>
+    </li>)}
+  </ul>;
+}
+
+export function ClientFinance({ section, masked = false }: { section: "payments" | "agreements"; masked?: boolean }) {
   const finance = useFinance();
   const { data, error, notice, pending, mutate, refresh, clearNotice } = finance;
   const [dialog, setDialog] = useState<ClientDialog>();
@@ -374,24 +466,26 @@ export function ClientFinance({ section }: { section: "payments" | "agreements" 
     if (query === "return" || query === "cancel") setCheckout(query);
   }, []);
 
-  if (error) return <div className={styles.root}><Feedback notice={{ text: error, error: true }}/>
-    <button className="btn btn-outline" onClick={refresh}><RefreshCw size={16}/>Retry</button>
+  const rootClass = `${styles.root} ${styles.clientRoot}`;
+  if (error) return <div className={rootClass}>
+    <Frame label={section === "payments" ? "Billing records unavailable" : "Agreements unavailable"}>
+      <div className={styles.loadState}><Feedback notice={{ text: error, error: true }}/>
+        <button type="button" className="btn btn-outline" onClick={refresh}><RefreshCw size={16}/>Retry</button>
+      </div>
+    </Frame>
   </div>;
-  if (!data) return <p className={styles.loading} role="status">Loading {section === "payments" ? "billing records" : "agreements"}…</p>;
-  const balances = new Map<string, number>();
-  for (const invoice of data.invoices) {
-    if (invoice.status === "Open" || invoice.status === "Processing") {
-      balances.set(invoice.currency, (balances.get(invoice.currency) || 0) + invoice.balance_minor);
-    }
-  }
+  if (!data) return <div className={rootClass}>
+    <p className={styles.loading} role="status">Loading {section === "payments" ? "billing records" : "agreements"}…</p>
+  </div>;
   const paymentAllowed = data.checkoutMode !== "unconfigured";
   const invoicesDue = data.invoices.filter(invoice => invoice.status === "Open" && invoice.balance_minor > 0).length;
   const canPay = (invoice: Invoice) => invoice.status === "Open" && invoice.balance_minor > 0 && paymentAllowed && !invoice.payment_blocked;
   const pay = (invoice: Invoice, choice?: { payNext?: true; amountMinor?: number }) => void mutate({ action: "checkout", id: invoice.id, ...choice });
   const openInvoice = (invoice: Invoice) => { clearNotice(); setDialog({ type: "invoice", invoice }); };
+  const openAgreement = (agreement: Agreement) => { clearNotice(); setDialog({ type: "agreement", agreement }); };
   const currentInvoice = dialog?.type === "invoice" ? data.invoices.find(invoice => invoice.id === dialog.invoice.id) ?? dialog.invoice : null;
 
-  return <div className={styles.root}>
+  return <div className={rootClass}>
     {!dialog && <Feedback notice={notice}/>}
     {section === "payments" ? <>
       {checkout && <div className={styles.paymentNote} role="status">
@@ -399,18 +493,9 @@ export function ClientFinance({ section }: { section: "payments" | "agreements" 
           : "Checkout was closed. Your invoice and payment status are shown below."}</span>
         <button type="button" className={styles.link} onClick={refresh}><RefreshCw size={15}/>Refresh status</button>
       </div>}
-      <section className={styles.summary} aria-label="Outstanding balances">
-        <span className={styles.tile}><CreditCard size={25} aria-hidden="true"/></span>
-        <div>
-          <h2>Outstanding balance</h2>
-          {balances.size ? <ul>{[...balances].map(([currency, total]) => <li key={currency}>{amount(total, currency)}</li>)}</ul>
-            : <strong>No balance due</strong>}
-          {invoicesDue > 0 && <p>{invoicesDue} {invoicesDue === 1 ? "invoice" : "invoices"} awaiting payment</p>}
-        </div>
-        {data.checkoutMode === "sandbox" && <span className={styles.sandbox}>Stripe test checkout</span>}
-      </section>
+      <BalanceOverview data={data}/>
       {invoicesDue > 0 && !paymentAllowed && <p className={styles.paymentNote}><LockKeyhole size={17} aria-hidden="true"/> Online checkout is unavailable. Contact your assigned representative about these invoices.</p>}
-      <Frame label="Invoices" count={data.invoices.length}>
+      <Frame label="Invoices" count={data.invoices.length} description="Review charges, payment schedules and due dates.">
         <InvoiceList invoices={data.invoices} empty="Invoices from Walshken will appear here." select={openInvoice}
           actions={invoice => <>
             <PdfLink kind="invoice" id={invoice.id}/>
@@ -420,29 +505,26 @@ export function ClientFinance({ section }: { section: "payments" | "agreements" 
           </>}/>
       </Frame>
       <PaymentHistory payments={data.payments} refresh={refresh}/>
-    </> : <Frame label="Agreements" count={data.agreements.length}>
-      <AgreementList agreements={data.agreements}
-        select={agreement => { clearNotice(); setDialog({ type: "agreement", agreement }); }}
-        actions={agreement => agreement.status === "Signed"
-          ? <PdfLink kind="agreement" id={agreement.id} text="Download signed copy"/>
-          : <button type="button" className="btn btn-outline btn-small" onClick={() => { clearNotice(); setDialog({ type: "agreement", agreement }); }}>View agreement</button>}/>
+    </> : <Frame label="Case agreements" count={data.agreements.length} description="Review issued terms, respond, and access signed copies.">
+      <ClientAgreementList agreements={data.agreements} open={openAgreement}/>
     </Frame>}
-    {currentInvoice && <Dialog title={currentInvoice.invoice_number || "Invoice details"} close={close}>
-      <InvoiceBreakdown invoice={currentInvoice}/>
+    {currentInvoice && <Dialog title={currentInvoice.invoice_number || "Invoice details"} close={close} clientLabel="Invoice" masked={masked}>
+      <InvoiceBreakdown invoice={currentInvoice} client/>
       <Feedback notice={notice}/>
       {canPay(currentInvoice) && <PayInvoiceOptions invoice={currentInvoice} busy={pending} pay={choice => pay(currentInvoice, choice)}/>}
-      <div className={styles.actionBar}><PdfLink kind="invoice" id={currentInvoice.id}/></div>
+      <div className={styles.documentActions}><PdfLink kind="invoice" id={currentInvoice.id} text="Download invoice PDF"/></div>
     </Dialog>}
-    {dialog?.type === "agreement" && <Dialog title={dialog.agreement.title} close={close}>
-      <AgreementTerms agreement={dialog.agreement}/>
+    {dialog?.type === "agreement" && <Dialog title={dialog.agreement.title} close={close} clientLabel="Agreement" masked={masked}>
+      <AgreementTerms agreement={dialog.agreement} client/>
       <Feedback notice={notice}/>
-      {dialog.agreement.status !== "Draft" && <PdfLink kind="agreement" id={dialog.agreement.id}
-        text={dialog.agreement.status === "Signed" ? "Download signed copy" : "Download agreement"}/>}
       {dialog.agreement.status === "Issued" && <AgreementResponse agreement={dialog.agreement} busy={pending} answer={async (input, before) => {
         const result = await mutate(input, before);
         if (result) setDialog(undefined);
         return result;
       }}/>}
+      {dialog.agreement.status !== "Draft" && <div className={styles.documentActions}>
+        <PdfLink kind="agreement" id={dialog.agreement.id} text={dialog.agreement.status === "Signed" ? "Download signed copy" : "Download agreement PDF"}/>
+      </div>}
     </Dialog>}
   </div>;
 }

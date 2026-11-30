@@ -1,3 +1,5 @@
+import { requireStaffFeature } from "@/lib/walshken/workspace-authorization";
+import { workspaceAction } from "@/lib/walshken/workspace-features";
 import { audit, checkOrigin, currentActor, database, fail, handleError, json, needsStaffMfa, payload, throttle } from "@/lib/walshken/server";
 import { buildPerformanceReport, performanceAction, performancePhoto, requirePerformance } from "@/lib/walshken/staff-performance";
 
@@ -17,6 +19,7 @@ export async function GET(request: Request) {
   try {
     const { db, actor } = await access(request);
     const params = new URL(request.url).searchParams;
+    requireStaffFeature(actor,"reports",params.has("format")?"export":"view");
     if (params.has("photo")) return await performancePhoto(db, actor, params.get("photo") ?? "");
     if (params.has("format")) {
       const { downloadPerformanceReport } = await import("@/lib/walshken/staff-performance-export");
@@ -34,6 +37,8 @@ export async function POST(request: Request) {
     checkOrigin(request);
     const { db, actor } = await access(request);
     await throttle(db, `performance-change:${actor.id}`, 20, 60_000);
-    return json(await performanceAction(db, actor, await payload(request)));
+    const data=await payload(request);
+    requireStaffFeature(actor,"reports",workspaceAction(typeof data.action==="string"?data.action:""));
+    return json(await performanceAction(db, actor, data));
   } catch (error) { return handleError(error); }
 }

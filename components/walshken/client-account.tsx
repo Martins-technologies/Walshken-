@@ -42,6 +42,7 @@ function ProfileField({field,data}:{field:string;data:ProfileData}){
 }
 export function ClientAccount(){
   const [data,setData]=useState<ProfileData>(),[error,setError]=useState(""),[notice,setNotice]=useState(""),[busy,setBusy]=useState(false);
+  const [dirty,setDirty]=useState(false);
   const load=useCallback(async()=>{try{setData(await clientRequest<ProfileData>("/api/customer/profile"));setError("");}catch(e){setError((e as Error).message);}},[]);
   useEffect(()=>{void load();},[load]);
   async function save(event:FormEvent<HTMLFormElement>){
@@ -51,37 +52,68 @@ export function ClientAccount(){
     const changed:Record<string,unknown>={...values,version:data.version};
     if(!data.verifiedFields.includes("citizenships"))changed.citizenships=form.getAll("citizenships");
     setBusy(true);setError("");setNotice("");
-    try{await clientRequest("/api/customer/profile",changed);setNotice("Your profile has been saved.");await load();}
+    try{await clientRequest("/api/customer/profile",changed);setDirty(false);setNotice("Your profile has been saved.");await load();}
     catch(e){setError((e as Error).message);}
     finally{setBusy(false);}
   }
-  return <><Feedback error={error}/>{!data ?!error&&<p className="client-loading" role="status">Loading your profile…</p>:<>
-    <section className="client-card"><div className="client-card-heading"><div><h2>Profile completion</h2><p>Based on the required details saved to your account.</p></div><strong>{data.completion}%</strong></div>
-      <progress aria-label="Profile completion" value={data.completion} max={100}/><p className="client-small">To change a company-verified field, request a correction in <Link href="/customer/security">Security & privacy</Link>.</p>
-    </section>
-    <form method="post" key={data.version} onSubmit={save}>
-      {groups.map(([title,fields])=><section className="client-card" key={title}><div className="client-card-heading"><h2>{title}</h2></div><div className="client-form client-form-grid">{fields.map(field=><ProfileField key={field} field={field} data={data}/>)}</div></section>)}
-      <div className="client-form-actions"><button className="btn btn-blue" disabled={busy}>{busy?"Saving…":"Save profile"}</button>{notice&&<p role="status" className="client-success">{notice}</p>}</div>
-    </form>
-    <section className="client-card"><div className="client-card-heading"><h2>Profile history</h2></div>
-      {data.history.length?<ul className="client-list">{data.history.map(item=><li key={item.id}><div><strong>{item.action}</strong><p>{item.fields.map(field=>formLabels[field]??field).join(", ")}</p><small>{item.actor} · {dateLabel(item.createdAt)}</small></div></li>)}</ul>:<ClientEmpty icon="history" title="No profile changes recorded"/>}
-    </section>
-  </>}</>;
+  return <>
+    <Feedback error={error} notice={notice}/>
+    {!data&&(error?<button type="button" className="btn btn-outline" onClick={()=>void load()}>Retry loading profile</button>:<p className="client-loading" role="status">Loading your profile…</p>)}
+    {data&&<div className="client-profile-layout">
+      <form method="post" key={data.version} onSubmit={save} onChange={()=>{setDirty(true);setNotice("");}} onReset={()=>{setDirty(false);setError("");}}>
+        {groups.map(([title,fields],index)=><section className="client-card" key={title}>
+          <div className="client-card-heading client-settings-heading"><span className="client-symbol"><Icon name={["user","file","phone"][index]} size={17}/></span><h2>{title}</h2></div>
+          <div className="client-form client-form-grid">{fields.map(field=><ProfileField key={field} field={field} data={data}/>)}</div>
+        </section>)}
+        <div className="client-profile-actions">
+          <span aria-live="polite">{dirty?"You have unsaved changes.":notice||"Your profile is up to date."}</span>
+          <div className="client-form-actions">
+            {dirty&&<button type="reset" className="btn btn-outline" disabled={busy}>Discard changes</button>}
+            <button className="btn btn-blue" disabled={busy||!dirty}>{busy?"Saving…":"Save profile"}</button>
+          </div>
+        </div>
+      </form>
+      <aside aria-label="Profile summary">
+        <section className="client-card client-profile-summary">
+          <div className="client-card-heading"><h2>Profile completion</h2><strong>{data.completion}%</strong></div>
+          <progress aria-label="Profile completion" value={data.completion} max={100}/>
+          <p className="client-small">Based on the required details saved to your account.</p>
+          <p className="client-small">To change a company-verified field, request a correction in <Link href="/customer/security">Security & privacy</Link>.</p>
+        </section>
+        <section className="client-card"><div className="client-card-heading"><h2>Profile history</h2></div>
+          {data.history.length?<ul className="client-list">{data.history.map(item=><li key={item.id}><div><strong>{item.action}</strong><p>{item.fields.map(field=>formLabels[field]??field).join(", ")}</p><small>{item.actor} · {dateLabel(item.createdAt)}</small></div></li>)}</ul>:<ClientEmpty icon="history" title="No profile changes recorded"/>}
+        </section>
+      </aside>
+    </div>}
+  </>;
 }
 export function ClientAlerts({onChanged}:{onChanged:()=>void}){
   const [data,setData]=useState<AlertsData>(),[error,setError]=useState(""),[notice,setNotice]=useState(""),[busy,setBusy]=useState(false);
-  const load=useCallback(()=>clientRequest<AlertsData>("/api/customer/notifications").then(setData).catch(e=>setError(e.message)),[]);
+  const [filter,setFilter]=useState<"all"|"unread">("all");
+  const load=useCallback(()=>clientRequest<AlertsData>("/api/customer/notifications").then(result=>{setData(result);setError("");}).catch(e=>setError(e.message)),[]);
   useEffect(()=>{void load();},[load]);
   async function action(path:string,body:Record<string,unknown>){
     setBusy(true);setError("");setNotice("");
     try{const response=await clientRequest<{message?:string}>("/api/customer/"+path,body);setNotice(response.message??"Notification status updated.");await load();onChanged();}
     catch(e){setError((e as Error).message);}finally{setBusy(false);}
   }
+  const notifications=data?.notifications.filter(item=>filter==="all"||!item.readAt)??[];
   return <><Feedback error={error} notice={notice}/>
-    <section className="client-card"><div className="client-card-heading"><div><h2>Notification center</h2><p>{data?.unread??0} unread updates</p></div>{Boolean(data?.unread)&&<button className="btn btn-outline" type="button" disabled={busy} onClick={()=>void action("notification-read",{all:true})}>Mark all as read</button>}</div>
-      {data?.notifications.length?<ul className="client-list">{data.notifications.map(item=><li key={item.id}><div><Link href={item.href}><strong>{item.title}</strong></Link><p>{item.body}</p><small>{dateLabel(item.createdAt)}{!item.readAt?" · Unread":""}{["Queued","Processing","Accepted","Retry","Failed","Delivered","Delayed","Bounced","Complained"].includes(item.delivery)?` · Email ${item.delivery.toLowerCase()}`:""}</small></div>{!item.readAt&&<button className="client-text" type="button" disabled={busy} onClick={()=>void action("notification-read",{id:item.id})}>Mark read</button>}</li>)}</ul>:data?<ClientEmpty icon="bell" title="No notifications yet"/>:!error&&<p className="client-loading" role="status">Loading notifications…</p>}
+    <section className="client-card">
+      <div className="client-card-heading"><div><h2>Notification center</h2>{data&&<p>{data.unread} unread updates</p>}</div>{Boolean(data?.unread)&&<button className="btn btn-outline" type="button" disabled={busy} onClick={()=>void action("notification-read",{all:true})}>Mark all as read</button>}</div>
+      {Boolean(data?.notifications.length)&&<div className="client-notification-filters" aria-label="Filter notifications" role="group">
+        <button type="button" aria-pressed={filter==="all"} onClick={()=>setFilter("all")}>All updates</button>
+        <button type="button" aria-pressed={filter==="unread"} onClick={()=>setFilter("unread")}>Unread {data?.unread}</button>
+      </div>}
+      {notifications.length>0?<ul className="client-list client-notification-list">{notifications.map(item=><li key={item.id} data-unread={!item.readAt}>
+        <span className="client-symbol"><Icon name="bell" size={16}/></span>
+        <div><Link href={item.href}><strong>{item.title}</strong></Link><p>{item.body}</p><small>{dateLabel(item.createdAt)}{!item.readAt?" · Unread":""}{["Queued","Processing","Accepted","Retry","Failed","Delivered","Delayed","Bounced","Complained"].includes(item.delivery)?` · Email ${item.delivery.toLowerCase()}`:""}</small></div>
+        {!item.readAt&&<button className="client-text" type="button" disabled={busy} onClick={()=>void action("notification-read",{id:item.id})}>Mark read</button>}
+      </li>)}</ul>:data?<ClientEmpty icon="bell" title={filter==="unread"?"You’re all caught up":"No notifications yet"}/>:error?<button className="btn btn-outline" type="button" onClick={()=>void load()}>Retry notifications</button>:<p className="client-loading" role="status">Loading notifications…</p>}
     </section>
-    {data&&<section className="client-card"><div className="client-card-heading"><div><h2>Email preferences</h2><p>Optional alerts contain a sign-in link without your case details.</p></div></div><label className="client-switch"><input type="checkbox" checked={data.preferences.email} disabled={busy} onChange={e=>void action("notification-preferences",{email:e.target.checked})}/> Email me about new updates</label></section>}
+    {data&&<section className="client-card"><div className="client-card-heading"><div><h2>Email preferences</h2><p>Optional alerts contain a sign-in link without your case details.</p></div></div>
+      <label className="client-switch"><input type="checkbox" checked={data.preferences.email} disabled={busy} onChange={e=>void action("notification-preferences",{email:e.target.checked})}/> Email me about new updates</label>
+    </section>}
   </>;
 }
 export function ClientSecurity({cases,person}:{cases:ClientCase[];person:{email:string}}){
@@ -104,12 +136,19 @@ export function ClientSecurity({cases,person}:{cases:ClientCase[];person:{email:
   }
   const decision=privacy?.consents?.find(item=>!item.case_id&&item.policy_id===privacy.privacyPolicy?.id);
   return <><Feedback error={error} notice={notice}/>
-    <section className="client-card"><div className="client-card-heading"><div><h2>Devices & sessions</h2><p>Review sign-ins and end a session you no longer use.</p></div>{sessions?.some(item=>!item.current&&!item.endedAt)&&<button className="btn btn-outline" type="button" disabled={busy} onClick={()=>void send("/api/customer/session-revoke-others",{})}>End other sessions</button>}</div>
+    <nav className="client-settings-nav" aria-label="Security settings">
+      <a href="#client-devices"><Icon name="monitor" size={16}/> Devices</a>
+      <a href="#client-authenticator"><Icon name="shield" size={16}/> Authenticator</a>
+      <a href="#client-email-password"><Icon name="lock" size={16}/> Email & password</a>
+      <a href="#client-privacy-notice"><Icon name="file" size={16}/> Privacy & consent</a>
+      <a href="#client-privacy-requests"><Icon name="list" size={16}/> Privacy requests</a>
+    </nav>
+    <section className="client-card" id="client-devices"><div className="client-card-heading"><div><h2>Devices & sessions</h2><p>Review sign-ins and end a session you no longer use.</p></div>{sessions?.some(item=>!item.current&&!item.endedAt)&&<button className="btn btn-outline" type="button" disabled={busy} onClick={()=>void send("/api/customer/session-revoke-others",{})}>End other sessions</button>}</div>
       {sessions?.length?<ul className="client-list">{sessions.map(item=><li key={item.id}><div><strong>{item.device??"Browser"}</strong><p>{item.current?"This session":item.endedAt?"Ended":"Signed in"} · {dateLabel(item.createdAt)}</p>{item.lastSeenAt&&<small>Last activity {dateLabel(item.lastSeenAt)}</small>}</div>{!item.current&&!item.endedAt&&<button className="client-text" type="button" disabled={busy} onClick={()=>void send("/api/customer/session-revoke",{id:item.id})}>End session</button>}</li>)}</ul>:sessions?<ClientEmpty icon="lock" title="No session history"/>:!error&&<p className="client-loading" role="status">Loading session history…</p>}
       {events.length>0&&<details className="client-disclosure"><summary>Recent security activity</summary><ul className="client-list">{events.map(item=><li key={item.id}><strong>{item.event}</strong><small>{dateLabel(item.createdAt)}</small></li>)}</ul></details>}
     </section>
-    <ClientAuthenticator/>
-    <section className="client-card"><div className="client-card-heading"><div><h2>Email & password</h2><p>Signed in as {person.email}</p></div></div>
+    <div id="client-authenticator"><ClientAuthenticator/></div>
+    <section className="client-card" id="client-email-password"><div className="client-card-heading"><div><h2>Email & password</h2><p>Signed in as {person.email}</p></div></div>
       <div className="client-form-actions"><Link className="client-text" href="/customer/reset">Reset password <Icon name="right" size={16}/></Link></div>
       <details className="client-disclosure"><summary>Confirm your password for sensitive actions</summary><form method="post" className="client-form" onSubmit={event=>form(event,"/api/customer/reauthenticate")}><label>Password<input name="password" type="password" autoComplete="current-password" required/></label><div><button className="btn btn-blue" disabled={busy}>Confirm password</button></div></form></details>
       <details className="client-disclosure"><summary>Change password</summary><form method="post" className="client-form" onSubmit={event=>form(event,"/api/customer/password",{},()=>window.location.assign("/customer/sign-in"))}>
@@ -128,11 +167,11 @@ export function ClientSecurity({cases,person}:{cases:ClientCase[];person:{email:
         </form>
       </details>
     </section>
-    <section className="client-card"><div className="client-card-heading"><div><h2>Privacy notice & consent</h2><p>Read the current policy and review your decision.</p></div></div>
+    <section className="client-card" id="client-privacy-notice"><div className="client-card-heading"><div><h2>Privacy notice & consent</h2><p>Read the current policy and review your decision.</p></div></div>
       {privacy?.privacyPolicy?<><details className="client-disclosure"><summary>Read the privacy notice</summary><p className="client-preserve">{privacy.privacyPolicy.notice}</p><a className="client-text" href={privacy.privacyPolicy.reference} target="_blank" rel="noreferrer">Policy reference <Icon name="external" size={15}/></a><p className="client-small">Published {dateLabel(privacy.privacyPolicy.published_at)} · Retention policy {privacy.privacyPolicy.retention_days} days</p></details>
       <div className="client-form-actions"><button className="btn btn-outline" disabled={busy||decision?.decision==="Accepted"} onClick={()=>void send("/api/client-cases",{action:"consent",decision:"Accepted",policyRevision:privacy.privacyPolicy?.id})}>Record consent</button><button className="client-text" disabled={busy||decision?.decision!=="Accepted"} onClick={()=>void send("/api/client-cases",{action:"consent",decision:"Withdrawn",policyRevision:privacy.privacyPolicy?.id})}>Withdraw consent</button>{decision&&<span className="client-badge">{decision.decision} · {dateLabel(decision.created_at)}</span>}</div></>:<p className="client-small">No privacy notice has been published. You can still submit a privacy request.</p>}
     </section>
-    <section className="client-card"><div className="client-card-heading"><div><h2>Privacy requests</h2><p>Request a copy, correction, deletion or account closure for company review.</p></div></div>
+    <section className="client-card" id="client-privacy-requests"><div className="client-card-heading"><div><h2>Privacy requests</h2><p>Request a copy, correction, deletion or account closure for company review.</p></div></div>
       <form method="post" className="client-form client-form-grid" onSubmit={event=>form(event,"/api/client-cases",{action:"privacy-request"})}>
        <label>Request type<select name="type" value={requestType} onChange={e=>setRequestType(e.target.value)}>{["Data access","Data export","Document deletion","Account closure","Correction"].map(type=><option key={type}>{type}</option>)}</select></label>
        <label>Case scope<select name="case" required={requestType==="Document deletion"} defaultValue=""><option value="">Entire account</option>{cases.map(item=><option value={item.id} key={item.id}>{item.reference} · {item.title}</option>)}</select></label>

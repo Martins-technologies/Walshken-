@@ -1,3 +1,4 @@
+import { staffFeatureAllowed, type WorkspaceFeature } from "./workspace-features";
 import {policyDates,type EmploymentTerms} from "./employment-engine";
 import { employmentEngineEnabled } from "./employment-catalog";
 import { localInstant } from "./attendance-rules";
@@ -408,7 +409,15 @@ export async function staffCalendar(db: Db, actor: Actor, params: URLSearchParam
       }
     }
   }
-  const filteredEntries=entries.map(entry=>{
+  const features:Partial<Record<CalendarKind,WorkspaceFeature>>={
+    shift:"shifts",task:"tasks",project:"projects",meeting:"meetings",busy:"meetings",
+    leave:"leave",absence:"attendance",payroll:"payroll",
+  };
+  const permittedEntry=(entry:CalendarEntry)=>{
+    const feature=entry.kind==="approval"?(entry.id.startsWith("leave-")?"leave":entry.id.startsWith("swap:")?"shifts":"attendance"):features[entry.kind];
+    return !feature||staffFeatureAllowed(actor,feature);
+  };
+  const filteredEntries=entries.filter(permittedEntry).map(entry=>{
     if(!filters.country&&!filters.region&&!filters.jurisdiction)return entry;
     const startDate=entry.startDate>from?entry.startDate:from,endDate=entry.endDate<to?entry.endDate:to;
     const checkDays=[startDate,...[...possibleDays].filter(day=>day>startDate&&day<=endDate)];

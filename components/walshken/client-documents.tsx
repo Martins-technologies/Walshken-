@@ -13,6 +13,25 @@ type FileState={key:string;file:File;percent:number;status:"Ready"|"Uploading"|"
 const pretty=(stamp:string)=>new Date(stamp).toLocaleString(undefined,{dateStyle:"medium",timeStyle:"short"});
 const prettyDay=(day:string)=>new Date(day+"T12:00:00").toLocaleDateString(undefined,{dateStyle:"medium"});
 const kb=(bytes:number)=>new Intl.NumberFormat(undefined,{maximumFractionDigits:1}).format(bytes/1024)+" KB";
+const clientDocumentStatus: Record<string,{label:string;tone:string}> = {
+  Open:{label:"Required",tone:"required"},
+  Submitted:{label:"Under review",tone:"pending"},
+  Accepted:{label:"Approved",tone:"approved"},
+  "Replacement requested":{label:"Replacement requested",tone:"replacement"},
+  "Disposal approved":{label:"Disposal approved",tone:"neutral"},
+  Disposed:{label:"Disposed",tone:"neutral"},
+};
+
+function DocumentStatus({status,staff,missing=false}:{status:string;staff:boolean;missing?:boolean}) {
+  if(staff)return <span className={`client-doc-tag ${missing?"client-doc-attention":""}`}>{missing&&status!=="Replacement requested"?"Missing document":status}</span>;
+  const current=clientDocumentStatus[missing&&status!=="Replacement requested"?"Open":status]??{label:status,tone:"neutral"};
+  return <span className="client-doc-tag" data-tone={current.tone}>{current.label}</span>;
+}
+
+function scrollToUpload() {
+  const behavior=window.matchMedia("(prefers-reduced-motion: reduce)").matches?"instant":"smooth";
+  document.querySelector(".client-doc-upload")?.scrollIntoView({behavior,block:"start"});
+}
 function endpoint(action:string,caseId:string,staff:boolean,document?:string,version?:string,page?:number){
   const params=new URLSearchParams({case:caseId});
   if(staff)params.set("scope","staff");
@@ -103,25 +122,25 @@ export function SecureDocumentViewer({caseId,staff,item,version,canDownload,clos
     }catch(reason){setError(reason instanceof Error?reason.message:"Original download is unavailable.");}
     finally{setDownloading(false);}
   }
-  return <dialog ref={dialog} className="client-doc-dialog client-secure-doc" aria-label="Secure document preview" onCancel={close}>
-    <header><div><h2>{version.filename}</h2><p>Secure preview · Version {version.version}</p></div><button type="button" className="icon-button" aria-label="Close document preview" onClick={close}><Icon name="close"/></button></header>
+  return <dialog ref={dialog} className={`client-doc-dialog client-secure-doc${staff?"":" client-doc-reader"}`} aria-label="Secure document preview" onCancel={close}>
+    <header>{!staff&&<span className="client-doc-reader-icon"><Icon name="lock" size={19}/></span>}<div><h2>{version.filename}</h2><p>Secure preview · Version {version.version}</p></div><button type="button" className="icon-button" aria-label="Close document preview" onClick={close}><Icon name="close"/></button></header>
     <div className="client-doc-mask" onContextMenu={event=>event.preventDefault()} onDragStart={event=>event.preventDefault()}>
       {mask?<div role="status"><Icon name="lock" size={28}/><strong>{error?"Preview unavailable":"Private preview protected"}</strong><p>{error||"The page is hidden while Walshken verifies your access."}</p>{error&&<button className="btn btn-outline btn-small" type="button" onClick={()=>setReload(n=>n+1)}>Retry preview</button>}</div>:<img src={source} alt={`Secure image of ${version.filename}, page ${page}`} draggable={false}/>}
     </div>
     <footer><div className="client-doc-pages">
       <button type="button" className="icon-button" disabled={page<=1} aria-label="Previous page" onClick={()=>setPage(p=>p-1)}><Icon name="previous"/></button>
-      <span>{page} / {version.page_count}</span>
+      <span>{staff?`${page} / ${version.page_count}`:`Page ${page} of ${version.page_count}`}</span>
       <button type="button" className="icon-button" disabled={page>=version.page_count} aria-label="Next page" onClick={()=>setPage(p=>p+1)}><Icon name="next"/></button>
     </div><label><input type="checkbox" checked={privacy} onChange={event=>setPrivacy(event.target.checked)}/> Mask when window loses focus</label>
       {canDownload&&<button type="button" className="btn btn-outline btn-small" disabled={downloading} onClick={()=>void download()}><Icon name="download" size={16}/>{downloading?"Checking access…":"Download original"}</button>}
     </footer>
     {!mask&&error&&<p className="form-error" role="alert">{error}</p>}
-    <p className="client-doc-safety">{clientDocumentCaptureNotice}</p>
+    <p className="client-doc-safety">{!staff&&<Icon name="shield" size={14}/>} {clientDocumentCaptureNotice}</p>
   </dialog>;
 }
 
-function UploadBox({caseId,requests,replacement,selectedRequest,close,updated}:{
-  caseId:string;requests:ClientDocumentRequest[];replacement:ClientDocumentRow|null;selectedRequest:string;close:()=>void;updated:()=>void;
+function UploadBox({caseId,requests,replacement,selectedRequest,close,updated,masked}:{
+  caseId:string;requests:ClientDocumentRequest[];replacement:ClientDocumentRow|null;selectedRequest:string;close:()=>void;updated:()=>void;masked:boolean;
 }){
   const chooser=useRef<HTMLInputElement>(null),cameraInput=useRef<HTMLInputElement>(null);
   const [items,setItems]=useState<FileState[]>([]),[category,setCategory]=useState<string>(clientDocumentCategories[0]),[description,setDescription]=useState(""),[expiry,setExpiry]=useState("");
@@ -158,30 +177,37 @@ function UploadBox({caseId,requests,replacement,selectedRequest,close,updated}:{
     if(succeeded)updated();
     setBusy(false);
   }
-  return <section className="client-doc-card client-doc-upload">
-    <header><span className="icon-tile"><Icon name="attachment"/></span><div><h3>{replacement?"Submit a replacement":"Submit documents"}</h3><p>{replacement?`The existing version of ${replacement.filename} remains in your case history.`:"Add PDF, JPEG or PNG files. Each file can be up to 3 MB."}</p></div>{replacement&&<button className="btn btn-outline btn-small" type="button" disabled={busy} onClick={close}>Cancel replacement</button>}</header>
-    <form method="post" onSubmit={send}>
-      {!replacement&&<div className="client-doc-upload-fields">
-        <label>Document category<select value={requiredCategory??category} onChange={event=>setCategory(event.target.value)} disabled={busy||!!requiredCategory}>{clientDocumentCategories.map(item=><option key={item}>{item}</option>)}</select></label>
-        <label>Document request<select value={requirement} onChange={event=>setRequirement(event.target.value)} disabled={busy}><option value="">No specific request</option>{requests.filter(item=>item.needs_submission||item.status==="Submitted").map(item=><option key={item.id} value={item.id}>{item.title}</option>)}</select></label>
-        <label>Description <span>(optional)</span><textarea maxLength={1000} value={description} onChange={event=>setDescription(event.target.value)} disabled={busy} rows={2} placeholder="Add details that will help staff review the file"/></label>
-      </div>}
-      <label className="client-doc-expiry-input">Expiry date for these files <span>(optional)</span><input type="date" value={expiry} onChange={event=>setExpiry(event.target.value)} disabled={busy}/></label>
-      <div className={`client-doc-drop ${drag?"drag-over":""}`} onDragOver={event=>{event.preventDefault();setDrag(true);}} onDragLeave={()=>setDrag(false)} onDrop={event=>{event.preventDefault();setDrag(false);add(Array.from(event.dataTransfer.files));}}>
-        <span className="icon-tile"><Icon name="file"/></span><strong>Drop your files here</strong>
-        <div><button type="button" className="btn btn-outline btn-small" disabled={busy} onClick={()=>chooser.current?.click()}>Choose files</button><button type="button" className="btn btn-outline btn-small" disabled={busy} onClick={()=>cameraInput.current?.click()}><Icon name="technology" size={16}/>Scan with camera</button></div>
+  const queued=items.filter(item=>item.status!=="Submitted").length;
+  return <section className="client-doc-card client-doc-upload" aria-labelledby="client-upload-title">
+    <header><span className="icon-tile"><Icon name="attachment"/></span><div><h3 id="client-upload-title">{replacement?"Submit a replacement":"Submit documents"}</h3><p>{replacement?`The existing version of ${replacement.filename} remains in your case history.`:"Upload files securely for your case team to review."}</p></div>{replacement&&<button className="btn btn-outline btn-small" type="button" disabled={busy} onClick={close}>Cancel replacement</button>}</header>
+    <form method="post" onSubmit={send} aria-busy={busy}>
+      <div className={`client-doc-drop ${drag?"drag-over":""}`} onDragOver={event=>{event.preventDefault();if(!busy)setDrag(true);}} onDragLeave={()=>setDrag(false)} onDrop={event=>{event.preventDefault();setDrag(false);add(Array.from(event.dataTransfer.files));}}>
+        <span className="icon-tile"><Icon name="file"/></span>
+        <div className="client-doc-drop-caption"><strong>Drop your files here</strong><p>PDF, JPEG or PNG · Up to 3 MB per file</p></div>
+        <div className="client-doc-drop-actions"><button type="button" className="btn btn-outline btn-small" disabled={busy} onClick={()=>chooser.current?.click()}>Choose files</button><button type="button" className="btn btn-outline btn-small" disabled={busy} onClick={()=>cameraInput.current?.click()}><Icon name="technology" size={16}/>Scan with camera</button></div>
         <input ref={chooser} type="file" accept={clientDocumentAccept} multiple={!replacement} hidden onChange={event=>{add(Array.from(event.target.files??[]));event.target.value="";}}/>
         <input ref={cameraInput} type="file" accept="image/*" capture="environment" hidden onChange={event=>{setCamera(event.target.files?.[0]??null);event.target.value="";}}/>
       </div>
-      {!!items.length&&<ul className="client-doc-queue">{items.map(item=><li key={item.key}><div><strong>{item.file.name}</strong><small>{kb(item.file.size)} · {item.status}</small>{item.note&&<small className={item.status==="Failed"?"client-doc-file-error":""}>{item.note}</small>}{item.status==="Uploading"&&<progress value={item.percent} max={100} aria-label={`Upload progress for ${item.file.name}`}/>}</div>{(item.status==="Ready"||item.status==="Failed")&&<button className="icon-button" type="button" aria-label={`Remove ${item.file.name}`} disabled={busy} onClick={()=>setItems(current=>current.filter(row=>row.key!==item.key))}><Icon name="close" size={16}/></button>}</li>)}</ul>}
+      {!replacement&&<div className="client-doc-upload-fields">
+        <label>Document category<select value={requiredCategory??category} onChange={event=>setCategory(event.target.value)} disabled={busy||!!requiredCategory}>{clientDocumentCategories.map(item=><option key={item}>{item}</option>)}</select>{requiredCategory&&<small>Set by the selected request</small>}</label>
+        <label><span>Document request <small>Optional</small></span><select value={requirement} onChange={event=>setRequirement(event.target.value)} disabled={busy}><option value="">No specific request</option>{requests.filter(item=>item.needs_submission||item.status==="Submitted").map(item=><option key={item.id} value={item.id}>{item.title}</option>)}</select></label>
+        <label><span>Description <small>Optional</small></span><textarea maxLength={1000} value={description} onChange={event=>setDescription(event.target.value)} disabled={busy} rows={2} placeholder="Add details that will help staff review the file"/></label>
+      </div>}
+      <label className="client-doc-expiry-input"><span>Expiry date for these files <small>Optional</small></span><input type="date" value={expiry} onChange={event=>setExpiry(event.target.value)} disabled={busy}/></label>
+      {!!items.length&&<ul className="client-doc-queue" aria-label="Files selected for upload">{items.map(item=><li key={item.key}>
+        <div><strong>{item.file.name}</strong><small>{kb(item.file.size)}</small>{item.note&&<small className={item.status==="Failed"?"client-doc-file-error":""}>{item.note}</small>}
+          {item.status==="Uploading"&&<div className="client-doc-progress"><progress value={item.percent} max={100} aria-label={`Upload progress for ${item.file.name}`}/><small>{item.percent}%</small></div>}</div>
+        <span className="client-doc-tag" data-tone={item.status==="Failed"?"error":item.status==="Submitted"?"approved":item.status==="Uploading"?"pending":"neutral"}>{item.status}</span>
+        {(item.status==="Ready"||item.status==="Failed")&&<button className="icon-button" type="button" aria-label={`Remove ${item.file.name}`} disabled={busy} onClick={()=>setItems(current=>current.filter(row=>row.key!==item.key))}><Icon name="close" size={16}/></button>}</li>)}</ul>}
       {error&&<p className="form-error" role="alert">{error}</p>}
-      <button className="btn btn-blue" type="submit" disabled={busy||!items.some(item=>item.status!=="Submitted")}><Icon name="attachment" size={17}/>{busy?"Uploading…":replacement?"Submit replacement":"Submit selected files"}</button>
+      <div className="client-doc-intake-actions"><button className="btn btn-blue" type="submit" disabled={busy||!queued}><Icon name="attachment" size={17}/>{busy?"Uploading…":replacement?"Submit replacement":"Submit selected files"}</button>
+        {queued>0&&<small>{queued} {queued===1?"file":"files"} ready for submission</small>}</div>
     </form>
-    {camera&&<ClientDocumentCamera file={camera} done={file=>{add([file]);setCamera(null);}} close={()=>setCamera(null)}/>}
+    {camera&&!masked&&<ClientDocumentCamera file={camera} done={file=>{add([file]);setCamera(null);}} close={()=>setCamera(null)}/>}
   </section>;
 }
 
-function ClientCaseDocuments({caseId,staff,onChanged}:{caseId:string;staff:boolean;onChanged?:()=>void}){
+function ClientCaseDocuments({caseId,staff,onChanged,masked=false}:{caseId:string;staff:boolean;onChanged?:()=>void;masked?:boolean}){
   const [data,setData]=useState<Data|null>(null),[error,setError]=useState(""),[notice,setNotice]=useState("");
   const [selected,setSelected]=useState(""),[replacement,setReplacement]=useState<ClientDocumentRow|null>(null),[requirement,setRequirement]=useState("");
   const [viewer,setViewer]=useState<{item:ClientDocumentRow;version:ClientDocumentVersionRow}|null>(null),[action,setAction]=useState<{item?:ClientDocumentRow;type:string}|null>(null);
@@ -194,7 +220,7 @@ function ClientCaseDocuments({caseId,staff,onChanged}:{caseId:string;staff:boole
   },[caseId,staff,selected]);
   useEffect(()=>{setData(null);setSelected("");setReplacement(null);setRequirement("");setViewer(null);setConfigureWatermark(false);},[caseId,staff]);
   useEffect(()=>{if(caseId)void reload();},[caseId,reload]);
-  useEffect(()=>{if(action){const node=dialog.current;node?.showModal();return()=>node?.close();}},[action]);
+  useEffect(()=>{if(action&&!masked){const node=dialog.current;node?.showModal();return()=>node?.close();}},[action,masked]);
   function current(item:ClientDocumentRow):ClientDocumentVersionRow{
     return {id:item.current_version_id,version:item.version,filename:item.filename,page_count:item.page_count,byte_size:item.byte_size,scan_status:item.scan_status,submitted_at:item.submitted_at,retain_until:item.retain_until,quality_flags:item.quality_flags,submitted_expiry_on:item.submitted_expiry_on};
   }
@@ -216,27 +242,30 @@ function ClientCaseDocuments({caseId,staff,onChanged}:{caseId:string;staff:boole
   const labels:Record<string,string>={review:"Review submission",hold:"Place legal hold","release-hold":"Release legal hold","request-deletion":"Request deletion","decide-deletion":"Review deletion request",policy:"Retention and download policy"};
   if(!caseId)return <p className="client-doc-empty">Select a case to manage its documents.</p>;
   return <div className={`client-doc-shell ${staff?"client-doc-staff":""}`}>
-    {error&&<div className="form-error" role="alert">{error} <button className="text-link" type="button" onClick={()=>void reload()}>Retry</button></div>}
-    {notice&&<p className="client-doc-status" role="status">{notice}</p>}
-    {!data&&!error&&<p role="status">Loading documents…</p>}
+    {error&&<div className="form-error client-doc-load-error" role="alert">{!staff&&<Icon name="alert" size={17}/>} {error} <button className="text-link" type="button" onClick={()=>void reload()}>Retry</button></div>}
+    {notice&&<p className="client-doc-status" role="status">{!staff&&<Icon name="success" size={17}/>} {notice}</p>}
+    {!data&&!error&&(staff?<p role="status">Loading documents…</p>:<section className="client-doc-card client-doc-loading" role="status"><span>Loading documents…</span><div aria-hidden="true"><i/><i/><i/></div></section>)}
     {data&&<>
       {!staff&&(data.uploadsAvailable
-        ?<UploadBox key={`${caseId}/${replacement?.id??""}/${requirement}`} caseId={caseId} requests={data.requests} replacement={replacement} selectedRequest={requirement} close={()=>setReplacement(null)} updated={()=>{void reload();onChanged?.();}}/>
-        :<section className="client-doc-card" role="status"><header><span className="icon-tile"><Icon name="shield"/></span><div><h3>Document uploads are paused</h3><p>Security screening is unavailable. Contact your case team through the portal if a document is due soon.</p></div><button type="button" className="btn btn-outline btn-small" onClick={()=>void reload()}>Check again</button></header></section>)}
-      {!!data.requests.length&&<section className="client-doc-card">
+        ?<UploadBox masked={masked} key={`${caseId}/${replacement?.id??""}/${requirement}`} caseId={caseId} requests={data.requests} replacement={replacement} selectedRequest={requirement} close={()=>setReplacement(null)} updated={()=>{void reload();onChanged?.();}}/>
+        :<section className="client-doc-card client-doc-paused" role="status"><header><span className="icon-tile"><Icon name="shield"/></span><div><h3>Document uploads are paused</h3><p>Security screening is unavailable. If a document is due soon, <a href={`/customer/contact?case=${encodeURIComponent(caseId)}`}>contact your case team</a>.</p></div><button type="button" className="btn btn-outline btn-small" onClick={()=>void reload()}>Check again</button></header></section>)}
+      <div className="client-doc-records">
+      {!!data.requests.length&&<section className="client-doc-card client-doc-checklist">
         <header><span className="icon-tile"><Icon name="list"/></span><div><h3>Document checklist</h3><p>{data.requests.filter(item=>item.needs_submission).length} of {data.requests.length} requests need a submission.</p></div></header>
-        <ul className="client-doc-list">{data.requests.map(item=><li key={item.id}><div><strong>{item.title}</strong>{item.instructions&&<small>{item.instructions}</small>}{item.expected_category&&<small>Required category · {item.expected_category}</small>}{item.due_on&&<small>Due {prettyDay(item.due_on)}</small>}</div><span className={`client-doc-tag ${item.needs_submission?"client-doc-attention":""}`}>{item.needs_submission&&item.status!=="Replacement requested"?"Missing document":item.status}</span>{!staff&&item.needs_submission&&<button className="btn btn-outline btn-small" type="button" disabled={!data.uploadsAvailable} onClick={()=>{setReplacement(null);setRequirement(item.id);document.querySelector(".client-doc-upload")?.scrollIntoView({behavior:"smooth",block:"center"});}}>Add file</button>}</li>)}</ul>
+        <ul className="client-doc-list">{data.requests.map(item=><li key={item.id}><div><strong>{item.title}</strong>{item.instructions&&<small>{item.instructions}</small>}{item.expected_category&&<small>Required category · {item.expected_category}</small>}{item.due_on&&<small>Due {prettyDay(item.due_on)}</small>}</div>
+          <DocumentStatus status={item.status} staff={staff} missing={item.needs_submission}/>
+          {!staff&&item.needs_submission&&<button className="btn btn-outline btn-small" type="button" disabled={!data.uploadsAvailable} onClick={()=>{setReplacement(null);setRequirement(item.id);scrollToUpload();}}>Add file</button>}</li>)}</ul>
       </section>}
-      <section className="client-doc-card">
+      <section className="client-doc-card client-doc-register">
         <header><span className="icon-tile"><Icon name="file"/></span><div><h3>Submitted documents</h3><p>{staff?"Review submitted versions and manage protected records.":"Check review progress and open a secure preview."}</p></div>{data.canConfigure&&<div className="client-doc-row-actions"><button className="btn btn-outline btn-small" type="button" onClick={()=>begin("policy")}><Icon name="shield" size={16}/>Document policy</button>{data.watermark&&<button className="btn btn-outline btn-small" type="button" onClick={()=>setConfigureWatermark(true)}>Watermark · {data.watermark.enabled?"On":"Off"}</button>}</div>}</header>
-        {!data.documents.length&&<p className="client-doc-empty">No documents have been submitted for this case.</p>}
+        {!data.documents.length&&(staff?<p className="client-doc-empty">No documents have been submitted for this case.</p>:<div className="client-doc-empty client-doc-empty-state"><span className="icon-tile"><Icon name="project" size={20}/></span><div><strong>No submitted documents</strong><p>Your files and review updates will appear here after you submit them.</p></div></div>)}
         <ul className="client-doc-list">{data.documents.map(item=>{
           const unavailable=!!item.deleted_at||item.disposal_status==="Approved",isOpen=selected===item.id;
           return <li key={item.id} className="client-doc-record">
-            <div className="client-doc-record-head"><div><strong>{item.filename}</strong><small>{item.category} · {kb(item.byte_size)} · Version {item.version}</small><small>{pretty(item.submitted_at)}</small>{item.description&&<small>{item.description}</small>}</div><span className="client-doc-tag">{item.deleted_at?"Disposed":item.disposal_status==="Approved"?"Disposal approved":item.review_status}</span></div>
+            <div className="client-doc-record-head">{!staff&&<span className="client-doc-file-icon"><Icon name="file" size={17}/></span>}<div><strong>{item.filename}</strong><small>{item.category} · {kb(item.byte_size)} · Version {item.version}</small><small>{pretty(item.submitted_at)}</small>{item.description&&<small>{item.description}</small>}</div><DocumentStatus status={item.deleted_at?"Disposed":item.disposal_status==="Approved"?"Disposal approved":item.review_status} staff={staff}/></div>
             <div className="client-doc-row-actions">
-              {!unavailable&&<button className="btn btn-outline btn-small" type="button" onClick={()=>setViewer({item,version:current(item)})}>Secure preview</button>}
-              {!unavailable&&!staff&&<button className="btn btn-outline btn-small" type="button" disabled={!data.uploadsAvailable} onClick={()=>{setReplacement(item);document.querySelector(".client-doc-upload")?.scrollIntoView({behavior:"smooth",block:"center"});}}>Submit replacement</button>}
+              {!unavailable&&<button className="btn btn-outline btn-small" type="button" onClick={()=>setViewer({item,version:current(item)})}>{!staff&&<Icon name="lock" size={14}/>}Secure preview</button>}
+              {!unavailable&&!staff&&<button className="btn btn-outline btn-small" type="button" disabled={!data.uploadsAvailable} onClick={()=>{setReplacement(item);scrollToUpload();}}>Submit replacement</button>}
               <button className="text-link" type="button" aria-expanded={isOpen} onClick={()=>setSelected(isOpen?"":item.id)}>{isOpen?"Hide history":"Version history"}</button>
               {staff&&!unavailable&&<button className="btn btn-blue btn-small" type="button" onClick={()=>begin("review",item)}>Review</button>}
               {!unavailable&&(!staff||data.canManage)&&!["Requested","Approved"].includes(item.disposal_status??"")&&<button className="text-link" type="button" onClick={()=>begin("request-deletion",item)}>Request deletion</button>}
@@ -256,9 +285,10 @@ function ClientCaseDocuments({caseId,staff,onChanged}:{caseId:string;staff:boole
           </li>;
         })}</ul>
       </section>
+      </div>
     </>}
     {configureWatermark&&data?.watermark&&<ClientDocumentWatermarkSettings caseId={caseId} value={data.watermark} onClose={()=>setConfigureWatermark(false)} onSaved={message=>{setConfigureWatermark(false);setNotice(message);void reload();onChanged?.();}}/>}
-    {viewer&&<SecureDocumentViewer key={viewer.version.id} item={viewer.item} version={viewer.version} caseId={caseId} staff={staff} canDownload={!!data?.canDownload} close={()=>setViewer(null)}/>}
+    {viewer&&!masked&&<SecureDocumentViewer key={viewer.version.id} item={viewer.item} version={viewer.version} caseId={caseId} staff={staff} canDownload={!!data?.canDownload} close={()=>setViewer(null)}/>}
     {action&&<dialog ref={dialog} className="client-doc-dialog" aria-label={labels[action.type]} onCancel={closeAction}>
       <header><div><h2>{labels[action.type]}</h2>{action.item&&<p>{action.item.filename}</p>}</div><button type="button" className="icon-button" aria-label="Close" onClick={closeAction}><Icon name="close"/></button></header>
       <form method="post" className="client-doc-decision" onSubmit={apply}>
@@ -280,5 +310,5 @@ function ClientCaseDocuments({caseId,staff,onChanged}:{caseId:string;staff:boole
   </div>;
 }
 
-export function ClientDocuments({caseId}:{caseId:string}){return <ClientCaseDocuments staff={false} caseId={caseId}/>;}
+export function ClientDocuments({caseId,masked}:{caseId:string;masked?:boolean}){return <ClientCaseDocuments staff={false} caseId={caseId} masked={masked}/>;}
 export function StaffClientDocuments({caseId,onChanged}:{caseId:string;onChanged?:()=>void}){return <ClientCaseDocuments staff caseId={caseId} onChanged={onChanged}/>;}

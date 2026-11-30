@@ -1,7 +1,37 @@
 import { permissionScope, staffReadinessEnabled, type StaffAction } from "./staff-permissions";
-import { canSuper, fail, one, scope, type Actor, type Db } from "./server";
+import { all, canSuper, fail, now, one, scope, type Actor, type Db } from "./server";
+import { emitStaffChatEvent } from "./staff-chat-events";
 
 export const projectLifecycleEnabled = () => process.env.WALSHKEN_PROJECT_LIFECYCLE_ENABLED === "1";
+export const projectChannelSyncEnabled = () => projectLifecycleEnabled() && process.env.WALSHKEN_PROJECT_CHANNEL_SYNC_ENABLED === "1";
+export const projectChannelRestriction = () => process.env.WALSHKEN_STAFF_CHAT_EXTRAS_ENABLED === "1" ? `EXISTS (
+  SELECT 1 FROM staff_chat_conversation_metadata info WHERE info.org_id=c.org_id AND info.conversation_id=c.id
+    AND (info.team_id IS NOT NULL OR info.visibility IN ('Private','Restricted')))` : "false";
+
+export async function syncProjectConversationMembers(db: Db, orgId: string, projectId: string, conversationId?: string) {
+  if (!projectChannelSyncEnabled()) return;
+  const standard = `c.org_id=? AND c.project_id=? AND c.kind='Project' AND c.status IN ('Active','Pending')
+    AND c.department_id IS NULL AND c.country IS NULL AND (c.closes_at IS NULL OR c.closes_at>?)
+    AND (?::text IS NULL OR c.id=?)`;
+  const args = [orgId, projectId, now(), conversationId ?? null, conversationId ?? null];
+  const restricted = projectChannelRestriction();
+  const removed = await all<{conversation_id:string}>(db, `DELETE FROM conversation_members m USING conversations c
+    WHERE m.conversation_id=c.id AND m.project_managed AND ${standard}
+      AND ((${restricted}) OR NOT EXISTS (SELECT 1 FROM project_assignments a WHERE a.org_id=c.org_id
+        AND a.project_id=c.project_id AND a.employee_id=m.employee_id AND a.unassigned_at IS NULL))
+    RETURNING m.conversation_id`, ...args);
+  const added = await all<{conversation_id:string}>(db, `INSERT INTO conversation_members (id,conversation_id,employee_id,project_managed)
+    SELECT gen_random_uuid()::text,c.id,a.employee_id,true FROM conversations c
+    JOIN project_assignments a ON a.org_id=c.org_id AND a.project_id=c.project_id AND a.unassigned_at IS NULL
+    JOIN employees e ON e.org_id=c.org_id AND e.id=a.employee_id AND e.role<>'guest'
+      AND e.status='Active' AND e.employment_status<>'Ended'
+    WHERE ${standard} AND NOT (${restricted}) ON CONFLICT (conversation_id,employee_id) DO NOTHING
+    RETURNING conversation_id`, ...args);
+  if (!conversationId) {
+    const changed = new Set([...removed,...added].map(member=>member.conversation_id));
+    for (const channel of changed) await emitStaffChatEvent(db,orgId,channel,"membership");
+  }
+}
 
 export function activeProjectAssignment(actorId: string, projectAlias = "p") {
   return {

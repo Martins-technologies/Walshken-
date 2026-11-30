@@ -4,7 +4,7 @@ import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "rea
 import { Icon } from "./brand";
 
 export type RecordRow = Record<string, string | number | null>;
-export type ResponseData = { ok?: boolean; message?: string; code?: string; error?: string; id?: string; url?: string };
+export type ResponseData = { ok?: boolean; message?: string; code?: string; error?: string; id?: string; url?: string; temporaryPassword?: string; username?: string; expiresAt?: string };
 export type Field = {
   preserveLocalValue?: boolean;
   name: string; label: string; type?: string; options?: readonly (string | readonly [string,string])[];
@@ -80,11 +80,12 @@ export function ActionForm({path,fields,submit,refresh,extra={},file=false,onDon
   path:string;fields:Field[];submit:string;refresh?:()=>void;extra?:Record<string,unknown>;file?:boolean;onDone?:(data:ResponseData)=>void;reset?:boolean;
 }){
   const [busy,setBusy]=useState(false),[status,setStatus]=useState(""),[code,setCode]=useState(""),[error,setError]=useState(false);
+  const [credential,setCredential]=useState<{password:string;username?:string;expiresAt?:string}|null>(null);
   async function send(event:FormEvent<HTMLFormElement>){
     event.preventDefault();
     if(busy)return;
     const form=event.currentTarget, formData=new FormData(form);
-    setBusy(true);setStatus("");setCode("");setError(false);
+    setBusy(true);setStatus("");setCode("");setCredential(null);setError(false);
     try{
       const data:Record<string,unknown>={...Object.fromEntries(formData),...extra};
       for(const field of fields) if(field.type==="checkbox") data[field.name]=formData.has(field.name);
@@ -92,7 +93,9 @@ export function ActionForm({path,fields,submit,refresh,extra={},file=false,onDon
       for(const field of fields) if(field.type==="datetime-local"&&!field.preserveLocalValue&&data[field.name]) data[field.name]=new Date(String(data[field.name])).toISOString();
       const result=await api(path,file?formData:data) as ResponseData;
       if(reset) form.reset();
-      setStatus(result.message??"Saved.");setCode(result.code??"");refresh?.();onDone?.(result);
+      setStatus(result.message??"Saved.");setCode(result.code??"");
+      if (result.temporaryPassword) setCredential({password:result.temporaryPassword,username:result.username,expiresAt:result.expiresAt});
+      refresh?.();onDone?.(result);
     }catch(e){setError(true);setStatus(e instanceof Error?e.message:"Please try again.");}
     finally{setBusy(false);}
   }
@@ -101,6 +104,12 @@ export function ActionForm({path,fields,submit,refresh,extra={},file=false,onDon
     <button className="btn btn-blue btn-small" disabled={busy}>{busy?"Working…":submit}</button>
     {status&&<p className={error?"form-error":"form-success"} role={error?"alert":"status"}><Icon name={error?"alert":"success"} size={16}/>{status}</p>}
     {code&&<div className="access-code"><strong>One-time code</strong><code>{code}</code><small>Share privately with the employee. This code is shown once.</small></div>}
+    {credential&&<div className="access-code" aria-label="Temporary sign-in details">
+      <strong>Sign-in name</strong><code>{credential.username}</code>
+      <strong>Temporary password</strong><code>{credential.password}</code>
+      <small>Share privately. The employee must replace it before getting access. {credential.expiresAt?`Expires ${dateText(credential.expiresAt,true)}.`:""}</small>
+      <button type="button" className="btn btn-outline btn-small" onClick={()=>setCredential(null)}>Hide sign-in details</button>
+    </div>}
   </form>;
 }
 export function Quick({path,data={},children,refresh,variant="outline",onDone}:{

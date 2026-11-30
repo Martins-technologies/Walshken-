@@ -9,6 +9,7 @@ import { purgeExpiredClientChallenges } from "@/lib/walshken/client-auth";
 import {processMeetingInvitationEmails} from "@/lib/walshken/meeting-invitation-email";
 import {maintainProjects} from "@/lib/walshken/projects";
 import {processNotificationEmails} from "@/lib/walshken/notification-email";
+import {purgeOldResendEvents} from "@/lib/walshken/resend-events";
 import { maintenanceAuthorized } from "@/lib/walshken/maintenance-auth";
 import { maintainMeetings } from "@/lib/walshken/meetings";
 import { database, fail, handleError, json, orgId } from "@/lib/walshken/server";
@@ -31,10 +32,11 @@ export async function GET(request:Request){
       expiredChallenges: await purgeExpiredClientChallenges(db),
       notifications: await processClientNotificationEmails(db,Math.max(0,Math.min(8500,41000-(Date.now()-started)))),
     } : undefined;
-    const [notificationEmails,meetingInvitationEmails]=await Promise.all([
+    const [notificationEmails,meetingInvitationEmails,expiredEmailReceipts]=await Promise.all([
       processNotificationEmails(db,Math.max(0,Math.min(12000,45000-(Date.now()-started)))),
       processMeetingInvitationEmails(db,Math.max(0,Math.min(11000,45000-(Date.now()-started)))),
+      purgeOldResendEvents(db).catch(()=>null),
     ]);
-    return json({...result,projects,meetingReminders,notificationEmails,meetingInvitationEmails,clientPortal},result.errors.length?503:200);
+    return json({...result,projects,meetingReminders,notificationEmails,meetingInvitationEmails,expiredEmailReceipts,clientPortal},result.errors.length?503:200);
   }catch(error){return handleError(error);}
 }

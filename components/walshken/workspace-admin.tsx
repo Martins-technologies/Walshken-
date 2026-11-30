@@ -41,19 +41,23 @@ function Employees({actor,data,refresh,rolesOnly,setQuery}:{actor:Viewer;data:Vi
         <label>Search employees<input name="q" type="search" defaultValue={registry?.query} maxLength={100}/></label>
         <button className="btn btn-blue btn-small">Search</button>
       </form>
-      {!rolesOnly&&actor.role==="super_admin"&&<Disclosure title="Add an employee"><ActionForm path="employees/add" fields={[
-        field("name","Full name"),field("email","Work email","email"),field("employeeNo","Employee ID"),field("title","Position","text",false),
+      {!rolesOnly&&actor.role==="super_admin"&&<Disclosure title="Add an employee">
+        {data.staffIdentity&&<p className="form-note">Use an employee ID or username. Accounts without a work email receive a temporary password for private handoff.</p>}
+        <ActionForm path="employees/add" fields={[
+        field("name","Full name"),field("email","Work email","email",!data.staffIdentity),{...field("employeeNo","Employee ID","text",!data.staffIdentity),max:40},
+        ...(data.staffIdentity?[{...field("username","Username","text",false),max:60}]:[]),field("title","Position","text",false),
         {name:"role",label:"Staff role",options:roleChoices,value:"employee",required:true},
         ...["Department","Division","Office"].map((kind)=>({name:kind.toLowerCase(),label:kind,options:options((data.units??[]).filter((r)=>r.kind===kind))})),
-        {name:"manager",label:"Reporting manager",options:options(data.staff??[])},{name:"country",label:"Country",options:countryChoices,required:true},
-        {name:"jurisdiction",label:"Employment jurisdiction",placeholder:"Enter the applicable jurisdiction code",required:true},
-        {name:"timeZone",label:"IANA time zone",placeholder:"For example, Europe/London",required:true},
+        {name:"manager",label:"Reporting manager",options:options(data.staff??[])},{name:"country",label:"Country",options:countryChoices,required:!data.staffIdentity},
+        {name:"jurisdiction",label:"Employment jurisdiction",placeholder:"Enter the applicable jurisdiction code",required:!data.staffIdentity},
+        {name:"timeZone",label:"IANA time zone",placeholder:"For example, Europe/London",required:!data.staffIdentity},
         {name:"employmentType",label:"Employment type",options:companyTypes,value:"Full-time",required:true},
+        ...(data.staffIdentity?[{name:"employmentStatus",label:"Employment status",options:["Active","On leave"],value:"Active",required:true}]:[]),
         field("hireDate","Original hire date","date",false),field("contractStart","Contract start date","date",false),field("phone","Contact number","tel",false),
         {name:"expectedHours",label:"Expected weekly hours",type:"number",value:40,min:0,max:80},
         {name:"breakPolicy",label:"Break policy",options:[["unpaid","Unpaid"],["paid","Paid"]],value:"unpaid",required:true},
         field("leaveDays","Annual leave days","number",false),
-      ]} submit="Create employee and invite" refresh={refresh}/></Disclosure>}
+      ]} submit={data.staffIdentity?"Create employee":"Create employee and invite"} refresh={refresh}/></Disclosure>}
       <Table rows={data.rows??[]} columns={[column("employee_no","ID"),column("name","Name"),roleColumn,column("department","Department"),dateColumn("hire_date","Original hire date"),status]}
         actions={(employee)=>(employee.id!==actor.id&&employee.role!=="super_admin"
           || employee.id===actor.id&&actor.role==="super_admin"&&!rolesOnly)&&<button type="button" className="btn btn-outline btn-small" onClick={()=>setSelected(value(employee,"id"))}>Manage</button>}/>
@@ -63,7 +67,7 @@ function Employees({actor,data,refresh,rolesOnly,setQuery}:{actor:Viewer;data:Vi
         <button className="btn btn-outline btn-small" type="button" disabled={registry.page>=registry.pages} onClick={()=>showPage(registry.page+1)}>Next</button>
       </div>}
     </Panel>
-    {row&&<Panel title={value(row,"name")} note={value(row,"email")}>
+    {row&&<Panel title={value(row,"name")} note={[value(row,"email"),value(row,"login_username")].filter(Boolean).join(" · ")}>
       {row.id!==actor.id&&<div className="row-actions">
         <Quick path="employees/status" data={{id:row.id,status:row.status==="Active"?"Suspended":"Active"}} refresh={refresh}
           variant={row.status==="Active"?"danger":"outline"}>{row.status==="Active"?"Suspend access":"Reactivate"}</Quick>
@@ -76,13 +80,14 @@ function Employees({actor,data,refresh,rolesOnly,setQuery}:{actor:Viewer;data:Vi
         {!rolesOnly&&<Disclosure title="Edit employee profile"><ActionForm key={value(row,"id")} path="employees/edit" fields={[
           { ...field("employeeNo","Employee ID"),value:row.employee_no },
           { ...field("name","Full name"),value:row.name },{ ...field("title","Position","text",false),value:row.title },
-          { ...field("email","Work email","email"),value:row.email },
+          { ...field("email","Work email","email",!data.staffIdentity),value:row.email },
+          ...(data.staffIdentity?[{...field("username","Username","text",false),value:row.login_username,max:60}]:[]),
           { ...field("phone","Contact number","tel",false),value:row.phone },
           ...["Department","Division","Office"].map((kind)=>({name:kind.toLowerCase(),label:kind,
             options:options((data.units??[]).filter((r)=>r.kind===kind)),value:row[kind.toLowerCase()+"_id"]})),
           {name:"manager",label:"Reporting manager",options:options((data.staff??[]).filter((person)=>person.id!==row.id)),value:row.manager_id},
-          {name:"country",label:"Country",options:countryChoices,value:row.country,required:true},
-          { ...field("jurisdiction","Employment jurisdiction"),value:row.jurisdiction },
+          {name:"country",label:"Country",options:countryChoices,value:row.country,required:!data.staffIdentity||row.country!=="ZZ"},
+          { ...field("jurisdiction","Employment jurisdiction","text",!data.staffIdentity||row.country!=="ZZ"),value:row.jurisdiction },
           { ...field("timeZone","IANA time zone"),value:row.time_zone },
           {name:"employmentType",label:"Employment type",options:companyTypes,value:row.employment_type,required:true},
           { ...field("hireDate","Original hire date","date",false),value:row.hire_date },
@@ -99,7 +104,14 @@ function Employees({actor,data,refresh,rolesOnly,setQuery}:{actor:Viewer;data:Vi
           onDone={()=>{if(row.id===actor.id)window.location.reload();}}/></Disclosure>}
         {row.id!==actor.id&&<><Disclosure title="Assign role"><ActionForm path="employees/role" fields={[{name:"role",label:"Role",options:roleChoices,value:row.role,required:true}]}
           extra={{id:row.id}} submit="Save role" refresh={refresh} reset={false}/></Disclosure>
-        <Disclosure title="Issue activation or reset code"><ActionForm path="employees/invite" fields={[]} extra={{id:row.id}} submit="Generate code" refresh={refresh}/></Disclosure>{data.readiness&&<Disclosure title="Email activation or reset code"><ActionForm path="employees/email-invite" fields={[]} extra={{id:row.id}} submit="Send access code" refresh={refresh}/></Disclosure>}</>}
+        {data.staffIdentity&&<>
+          {row.status==="Active"&&row.employment_status!=="Ended"&&<Disclosure title="Generate temporary password">
+            <p className="form-note">Issuing a temporary password replaces the employee’s password and signs them out everywhere.</p>
+            <ActionForm path="employees/temporary-password" fields={[]} extra={{id:row.id}} submit="Issue temporary password" refresh={refresh}/>
+          </Disclosure>}
+          <Disclosure title="Revoke sessions"><ActionForm path="employees/revoke-sessions" fields={[]} extra={{id:row.id}} submit="Sign out on all devices" refresh={refresh}/></Disclosure>
+        </>}
+        {row.email&&<><Disclosure title="Issue activation or reset code"><ActionForm path="employees/invite" fields={[]} extra={{id:row.id}} submit="Generate code" refresh={refresh}/></Disclosure>{data.readiness&&<Disclosure title="Email activation or reset code"><ActionForm path="employees/email-invite" fields={[]} extra={{id:row.id}} submit="Send access code" refresh={refresh}/></Disclosure>}</>}</>}
       </>}
     </Panel>}
   </>;
@@ -236,7 +248,7 @@ export function AdminViews({section,actor,data,refresh,setQuery}:{section:string
   if(section==="document-security")return <DocumentView actor={actor} data={data} refresh={refresh} admin/>;
   if(section==="website")return <Website data={data} refresh={refresh}/>;
   if(section==="countries")return <Countries data={data} refresh={refresh}/>;
-  if(section==="governance") return <StaffGovernance scanRequired={data.scanRequired} employment={data.employment} retention={data.retention} scans={data.scans??[]} rows={rows} staff={data.staff??[]} units={data.units??[]} notice={data.privacyNotice} acknowledgements={data.acknowledgements??[]} policies={data.jurisdictionPolicies??[]} refresh={refresh}/>;
+  if(section==="governance") return <StaffGovernance roleWorkspace={data.roleWorkspace} scanRequired={data.scanRequired} employment={data.employment} retention={data.retention} scans={data.scans??[]} rows={rows} staff={data.staff??[]} units={data.units??[]} notice={data.privacyNotice} acknowledgements={data.acknowledgements??[]} policies={data.jurisdictionPolicies??[]} refresh={refresh}/>;
   if(section==="integrations")return <Integrations data={data} refresh={refresh}/>;
   if(section==="payroll")return <Payroll data={data} refresh={refresh}/>;
   if(section==="departments")return <Panel title="Organization units">

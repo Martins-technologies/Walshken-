@@ -1,12 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
 import { all, audit, decryptSettings, encryptSettings, fail, integer, json, now, one, orgId, run, type Actor, type Db } from "./server";
-import { validateEmailSettings } from "./staff-delivery";
+import { deliverResend, renderWalshkenEmail, resendAvailable, resendBackoff, resendSettings, staffEmailOrigin, type EmailContent, type ResendSettings } from "./resend";
 
 export const notificationEmailEnabled = () => process.env.WALSHKEN_NOTIFICATION_EMAIL_ENABLED === "1";
 type Preference = { enabled: number; revision: number };
 type Delivery = { id: string; employee_id: string; status: string; attempts: number; created_at: string; first_attempt_at: string | null; encrypted_payload: string | null; transport_key_hash: string | null; lease_token: string };
-type Recipient = { email: string; status: string; employment_status: string; enabled: number; read_at: string | null };
-type EmailPayload = { from: string; to: string; subject: string; text: string };
+type Recipient = { email: string | null; status: string; employment_status: string; enabled: number; read_at: string | null };
+type EmailPayload = EmailContent & { from: string; to: string };
 const maxAttempts = 6;
 const retryWindowMs = 23 * 3_600_000;
 
@@ -14,10 +14,12 @@ export async function notificationEmailData(db: Db, actor: Actor) {
   if (!notificationEmailEnabled()) return null;
   const [preference, provider, deliveries] = await Promise.all([
     one<Preference>(db, "SELECT enabled,revision FROM notification_email_preferences WHERE employee_id=? AND org_id=?", actor.id, actor.org_id),
-    one(db, "SELECT id FROM integrations WHERE id='resend' AND enabled=1"),
-    all(db, "SELECT id,status,attempts,created_at,sent_at,error_code FROM notification_email_outbox WHERE employee_id=? AND org_id=? ORDER BY created_at DESC,id DESC LIMIT 20", actor.id, actor.org_id),
+    resendAvailable(db),
+    all(db, `SELECT o.id,COALESCE(e.state,o.status) AS status,o.attempts,o.created_at,o.sent_at,o.error_code
+      FROM notification_email_outbox o LEFT JOIN walshken_email_receipts e ON e.receipt_id=o.provider_id
+      WHERE o.employee_id=? AND o.org_id=? ORDER BY o.created_at DESC,o.id DESC LIMIT 20`, actor.id, actor.org_id),
   ]);
-  return { enabled: preference?.enabled === 1, revision: preference?.revision ?? 0, providerConfigured: Boolean(provider), deliveries };
+  return { enabled: preference?.enabled === 1, revision: preference?.revision ?? 0, providerConfigured: Boolean(provider), canReceiveEmail: Boolean(actor.email), deliveries };
 }
 
 export async function saveNotificationEmailPreference(db: Db, actor: Actor, data: Record<string, unknown>) {
@@ -27,8 +29,9 @@ export async function saveNotificationEmailPreference(db: Db, actor: Actor, data
   const enabled = data.enabled ? 1 : 0;
   const revision = integer(data.revision, "preference revision", 0, 1_000_000_000);
   await db.transaction(async tx => {
-    const employee = await one(tx, "SELECT id FROM employees WHERE id=? AND org_id=? AND status='Active' AND employment_status<>'Ended' FOR UPDATE", actor.id, actor.org_id);
+    const employee = await one<{email:string|null}>(tx, "SELECT email FROM employees WHERE id=? AND org_id=? AND status='Active' AND employment_status<>'Ended' FOR UPDATE", actor.id, actor.org_id);
     if (!employee) return fail(403, "This account cannot change notification preferences.");
+    if (enabled&&!employee.email) return fail(409,"A work email address is required for email alerts. In-app notifications are still available.");
     const current = await one<Preference>(tx, "SELECT enabled,revision FROM notification_email_preferences WHERE employee_id=? AND org_id=?", actor.id, actor.org_id);
     if ((current?.revision ?? 0) !== revision) return fail(409, "Your notification preferences changed. Refresh and try again.");
     await run(tx, `INSERT INTO notification_email_preferences(employee_id,org_id,enabled,revision,updated_at) VALUES(?,?,?,?,?)
@@ -40,11 +43,10 @@ export async function saveNotificationEmailPreference(db: Db, actor: Actor, data
 }
 
 function workflowPayload(from: string, to: string): EmailPayload {
-  let origin: URL;
-  try { origin = new URL(process.env.WALSHKEN_STAFF_EMAIL_ORIGIN || process.env.WALSHKEN_SITE_URL || "https://www.walshken.com"); }
-  catch { return fail(503, "The notification link is awaiting configuration."); }
-  if (origin.protocol !== "https:" || origin.username || origin.password || origin.pathname !== "/" || origin.search || origin.hash) return fail(503, "The notification link is awaiting configuration.");
-  return { from, to, subject: "New Walshken workspace notification", text: `You have a new update in your Walshken staff workspace.\n\nSign in to read it: ${new URL("/staff/notifications", origin).href}\n\nEmail notifications are enabled in your personal notification preferences. You can turn them off on the same page. Sensitive message, payroll, document and employee details are available only after sign-in.` };
+  const origin=staffEmailOrigin();
+  if (!origin) return fail(503, "The notification link is awaiting configuration.");
+  return {from,to,...renderWalshkenEmail("New Walshken workspace notification",["You have a new update in your Walshken staff workspace."],
+    {label:"Open notifications",url:new URL("/staff/notifications",origin).href},"Manage email updates in your notification preferences. Sensitive details are available after sign-in.")};
 }
 
 async function claim(db: Db): Promise<Delivery | null> {
@@ -71,14 +73,12 @@ export async function processNotificationEmails(db: Db, budgetMs = 12_000) {
   const result = { enabled: notificationEmailEnabled(), provider: "disconnected", processed: 0, sent: 0, retry: 0, skipped: 0, failed: 0 };
   if (!result.enabled || budgetMs < 1_000) return result;
   const deadline = Date.now() + Math.min(budgetMs, 20_000);
-  const integration = await one<{ configuration: string }>(db, "SELECT configuration FROM integrations WHERE id='resend' AND enabled=1");
-  if (!integration) return result;
-  let settings: { apiKey: string; from: string };
+  let settings: ResendSettings|null;
   try {
-    settings = await decryptSettings("resend", integration.configuration) as typeof settings;
-    validateEmailSettings(settings);
-    workflowPayload(settings.from, "pending@example.invalid");
+    settings = await resendSettings(db);
+    if(settings)workflowPayload(settings.from, "pending@example.invalid");
   } catch { result.provider = "configuration_error"; return result; }
+  if(!settings)return result;
   result.provider = "configured";
   const transportKeyHash = createHash("sha256").update(settings.apiKey).digest("hex");
 
@@ -92,7 +92,7 @@ export async function processNotificationEmails(db: Db, budgetMs = 12_000) {
       LEFT JOIN notification_email_preferences p ON p.employee_id=e.id AND p.org_id=e.org_id
       WHERE o.id=? AND o.org_id=?`, delivery.id, orgId);
     const skip = !recipient || recipient.status !== "Active" || recipient.employment_status === "Ended" ? "account_unavailable"
-      : recipient.enabled !== 1 ? "opted_out" : recipient.read_at ? "already_read"
+      : !recipient.email ? "no_email" : recipient.enabled !== 1 ? "opted_out" : recipient.read_at ? "already_read"
       : Date.now() - Date.parse(delivery.created_at) >= 24 * 3_600_000 ? "notification_expired" : null;
     if (skip) { await finish(db, delivery, "Skipped", skip); result.skipped++; continue; }
     if (delivery.attempts >= maxAttempts || (delivery.first_attempt_at && Date.now() - Date.parse(delivery.first_attempt_at) >= retryWindowMs)) {
@@ -104,7 +104,7 @@ export async function processNotificationEmails(db: Db, budgetMs = 12_000) {
     }
     let payload: EmailPayload;
     try {
-      payload = delivery.encrypted_payload ? await decryptSettings(`workflow-email/${delivery.id}`, delivery.encrypted_payload) as EmailPayload : workflowPayload(settings.from, recipient!.email);
+      payload = delivery.encrypted_payload ? await decryptSettings(`workflow-email/${delivery.id}`, delivery.encrypted_payload) as EmailPayload : workflowPayload(settings.from, recipient!.email!);
       if (payload.to !== recipient!.email) { await finish(db, delivery, "Skipped", "recipient_changed"); result.skipped++; continue; }
       const encrypted = delivery.encrypted_payload ?? await encryptSettings(`workflow-email/${delivery.id}`, payload);
       const stored = await run(db, "UPDATE notification_email_outbox SET encrypted_payload=?,transport_key_hash=?,first_attempt_at=COALESCE(first_attempt_at,?),attempts=attempts+1,updated_at=? WHERE id=? AND org_id=? AND status='Processing' AND lease_token=?", encrypted, transportKeyHash, now(), now(), delivery.id, orgId, delivery.lease_token);
@@ -113,26 +113,23 @@ export async function processNotificationEmails(db: Db, budgetMs = 12_000) {
     // Recheck consent/account immediately before transport. A request already sent cannot be recalled.
     const allowed = await one(db, `SELECT e.id FROM employees e JOIN notification_email_preferences p ON p.employee_id=e.id AND p.org_id=e.org_id
       JOIN notification_email_outbox o ON o.employee_id=e.id AND o.org_id=e.org_id
-      JOIN integrations i ON i.id='resend' AND i.enabled=1
       WHERE e.id=? AND e.org_id=? AND e.status='Active' AND e.employment_status<>'Ended' AND e.email=? AND p.enabled=1
       AND o.id=? AND o.status='Processing' AND o.lease_token=? AND o.lease_until>?`, delivery.employee_id, orgId, payload.to, delivery.id, delivery.lease_token, now());
     if (!allowed) { await finish(db, delivery, "Skipped", "consent_or_account_changed"); result.skipped++; continue; }
-    const response = await fetch("https://api.resend.com/emails", {
-      method: "POST", headers: { Authorization: `Bearer ${settings.apiKey}`, "Content-Type": "application/json", "Idempotency-Key": `workflow-notification/${orgId}/${delivery.id}` },
-      body: JSON.stringify({ ...payload, to: [payload.to] }), redirect: "error", cache: "no-store", signal: AbortSignal.timeout(Math.max(1, Math.min(8_000, deadline - Date.now()))),
-    }).catch(() => null);
-    const accepted = response?.ok ? await response.json().catch(() => null) : null;
-    if (response?.ok && typeof accepted?.id === "string" && /^[A-Za-z0-9_-]{1,200}$/.test(accepted.id)) {
-      await finish(db, delivery, "Sent", null, accepted.id); result.sent++; continue;
+    const current=await resendSettings(db).catch(()=>null);
+    if (current?.apiKey!==settings.apiKey || current?.from!==settings.from) {
+      await finish(db,delivery,"Failed","provider_changed");result.failed++;continue;
     }
-    const retryable = !response || response.ok || response.status === 429 || response.status === 409 || response.status >= 500;
-    if (retryable && delivery.attempts + 1 < maxAttempts) {
-      const retryAfter = Number(response?.headers.get("retry-after"));
-      const delay = Math.min(3_600_000, Math.max(60_000 * 2 ** delivery.attempts, Number.isFinite(retryAfter) ? retryAfter * 1_000 : 0));
-      await finish(db, delivery, "Retry", response ? `provider_${response.status}` : "transport_unavailable", null, new Date(Date.now() + delay).toISOString());
+    const sent=await deliverResend(settings,{...payload,to:[payload.to]},`workflow-notification/${orgId}/${delivery.id}`,Math.min(8_000,deadline-Date.now()));
+    if (sent.receipt) {
+      await finish(db, delivery, "Sent", null, sent.receipt); result.sent++; continue;
+    }
+    if (sent.retryable && delivery.attempts + 1 < maxAttempts) {
+      const delay=resendBackoff(delivery.attempts,sent.retryAfterMs);
+      await finish(db, delivery, "Retry", sent.error, null, new Date(Date.now() + delay).toISOString());
       result.retry++;
     } else {
-      await finish(db, delivery, "Failed", response ? `provider_${response.status}` : "retry_limit"); result.failed++;
+      await finish(db, delivery, "Failed", sent.error??"retry_limit"); result.failed++;
     }
   }
   return result;

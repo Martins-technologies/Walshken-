@@ -2,6 +2,7 @@
 import {RetentionManagement,type RetentionData} from "./retention-management";
 import {EmploymentManagement,type EmploymentManagementData} from "./employment-management";
 import { useState } from "react";
+import { WorkspaceRoleManager, type WorkspaceRoleData } from "./workspace-role-manager";
 import { staffActions } from "@/lib/walshken/staff-permissions";
 import { initialJurisdictions } from "@/lib/walshken/jurisdiction-catalog";
 import { roles, roleNames } from "@/lib/walshken/catalog";
@@ -10,13 +11,15 @@ import { ActionForm, Disclosure, Panel, Quick, Table, options, type RecordRow, t
 export type AuditFilters = {q?:string;query:string;employee?:string;administrator?:string;country?:string;department?:string;from:string;to:string;category:string;categories:string[];page:number;next:boolean};
 const text = (name:string,label:string,type="text",required=true): Field => ({name,label,type,required});
 
-export function StaffGovernance({rows,staff,units,notice,acknowledgements,policies,employment,scans,retention,scanRequired=true,refresh}: {
-  scanRequired?:boolean;retention?:RetentionData|null;scans:RecordRow[];employment?:EmploymentManagementData|null;rows:RecordRow[];staff:RecordRow[];units:RecordRow[];notice?:RecordRow|null;acknowledgements:RecordRow[];policies:RecordRow[];refresh:()=>void;
+export function StaffGovernance({rows,staff,units,notice,acknowledgements,policies,employment,scans,retention,roleWorkspace,scanRequired=true,refresh}: {
+  scanRequired?:boolean;retention?:RetentionData|null;roleWorkspace?:WorkspaceRoleData|null;scans:RecordRow[];employment?:EmploymentManagementData|null;rows:RecordRow[];staff:RecordRow[];units:RecordRow[];notice?:RecordRow|null;acknowledgements:RecordRow[];policies:RecordRow[];refresh:()=>void;
 }) {
   const [principal,setPrincipal] = useState("employee");
   const [scope,setScope] = useState("organization");
-  const internalRoles = roles.filter(role=>role!=="super_admin"&&role!=="guest").map(role=>[role,roleNames[role]] as const);
+  const internalRoles = [...roles.filter(role=>role!=="super_admin"&&role!=="guest").map(role=>[role,roleNames[role]] as const),
+    ...(roleWorkspace?.custom.map(role=>[String(role.id),String(role.name)] as const)??[])];
   return <>
+    {roleWorkspace&&<WorkspaceRoleManager data={roleWorkspace} staff={staff} units={units} refresh={refresh}/>}
     {employment&&<EmploymentManagement data={employment} refresh={refresh}/>}
     <Panel title="Scoped action permissions" note="An explicit denial takes precedence over a grant for the same action and employee.">
       <Disclosure title="Add or change a permission">
@@ -32,9 +35,17 @@ export function StaffGovernance({rows,staff,units,notice,acknowledgements,polici
             {name:"effect",label:"Permission",options:[["allow","Allow"],["deny","Deny"]],required:true},
           ]} submit="Save permission" refresh={refresh}/>
       </Disclosure>
-      <Table rows={rows} columns={[{key:"principal",title:"Assigned to"},{key:"scope",title:"Scope"},{key:"action",title:"Action"},{key:"effect",title:"Effect"}]}
+      <Table rows={rows.map(row=>({...row,principal:roleWorkspace?.custom.find(role=>role.id===row.principal)?.name??row.principal}))} columns={[{key:"principal",title:"Assigned to"},{key:"scope",title:"Scope"},{key:"action",title:"Action"},{key:"effect",title:"Effect"}]}
         empty="No additional permissions" actions={row=><Quick path="governance/permission-remove" data={{id:row.id}} refresh={refresh}>Remove rule</Quick>}/>
     </Panel>
+    {roleWorkspace&&<Panel title="Private-content review policy" note="Super Admin private-content review requires a documented organizational policy. Each review also requires a reason and is recorded in the audit history.">
+      <Disclosure title="Set organization's supervised review policy">
+        <ActionForm path="governance/permission-save" extra={{principalType:"role",principal:"super_admin",scopeType:"organization",capability:"communication.content"}} fields={[
+          {name:"effect",label:"Policy",options:[["allow","Allow reason-gated reviews"],["deny","Disable Super Admin content reviews"]],required:true},
+          {name:"purpose",label:"Documented organizational purpose",max:400,required:true},
+        ]} submit="Save audited policy" refresh={refresh}/>
+      </Disclosure>
+    </Panel>}
     <Panel title="Staff privacy notice" note="Publishing creates a dated version. Staff can read the current version and acknowledge it from My profile.">
       {notice&&<p><strong>{notice.title}</strong> · {String(notice.created_at).slice(0,10)}</p>}
       <Disclosure title="Publish a privacy notice"><ActionForm path="governance/notice-publish" fields={[text("title","Title"),text("body","Notice text","textarea")]} submit="Publish to staff" refresh={refresh}/></Disclosure>

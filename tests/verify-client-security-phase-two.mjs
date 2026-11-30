@@ -13,7 +13,7 @@ const root=process.cwd(), scratch=mkdtempSync(join(tmpdir(),"walshken-client-sec
 process.on("exit",()=>rmSync(scratch,{recursive:true,force:true}));
 symlinkSync(join(root,"drizzle"),join(scratch,"drizzle"),"dir");
 mkdirSync(join(scratch,"supabase","migrations"),{recursive:true});
-for(const file of ["20261125231710_staff_unit_memberships.sql","20261127090000_client_identity.sql","20261127090200_client_cases.sql","20261128105000_client_preferences_and_mfa.sql"]){
+for(const file of ["20261125231710_staff_unit_memberships.sql","20261127090000_client_identity.sql","20261127090200_client_cases.sql","20261128105000_client_preferences_and_mfa.sql","20261201000050_communication_email_delivery.sql"]){
   copyFileSync(join(root,"supabase","migrations",file),join(scratch,"supabase","migrations",file));
 }
 process.chdir(scratch);

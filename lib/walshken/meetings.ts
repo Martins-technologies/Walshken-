@@ -1,3 +1,5 @@
+import { requireStaffFeature } from "./workspace-authorization";
+import { staffFeatureAllowed, workspaceAction } from "./workspace-features";
 import { ParticipantInfo_Kind } from "@livekit/protocol";
 import { clientCallWebhook, isClientCallRoom } from "./client-calls";
 import { clientPortalEnabled } from "./client-feature";
@@ -10,12 +12,14 @@ import { canConfigureMeetingGuests, canInviteMeetingGuests, closeGuestPresence, 
 import {integrationSettings} from './integration-settings';
 import { canManageRecordingPolicy, currentRecordingRequest, managementRecordingEnabled, organizationRecordingPolicy, permittedRecordingCategory, recordRequestAction, saveRecordingPolicy, type RecordingCategory, type RecordingPolicy, type RecordingRole } from "./meeting-recording-policy";
 import { declinedGuestRecordingConsent, missingGuestRecordingConsent, shareMeetingGuestLink } from "./meeting-invitations";
+import { closeUnansweredStaffCalls, decideStaffCall, instantCallInvitationLifetime, staffInstantCallsEnabled } from "./staff-instant-calls";
 import { all, audit, canManage, colleague, datetime, fail, id, integer, json, notify, now, one, pick, requireStaff, requireSuper, run, stmt, str, throttle, type Actor, type Db, type Row } from "./server";
 
 type Meeting=GuestMeeting & {id:string;org_id:string;organizer_id:string;title:string;starts_at:string;ends_at:string;cancelled_at:string|null;
   provider_room:string|null;provider:string;mode:string;waiting_room:number;screen_sharing:string;ended_at:string|null;
   started_at:string|null;locked_at:string|null;recording_enabled:number;recording_retention_days:number;recording_category?:string|null;
-  requested_at:string|null;admitted_at:string|null;removed_at:string|null;can_publish:number;can_share:number;co_host:number;recording_consent:number|null;};
+  requested_at:string|null;admitted_at:string|null;removed_at:string|null;can_publish:number;can_share:number;co_host:number;recording_consent:number|null;
+  instant_invitation_expires_at?:string|null;instant_response?:string|null;instant_invited?:boolean;};
 type Policy={external_meetings:number;recording_policy:string;recording_retention_days:number};
 type Recording={id:string;egress_id:string|null;status:string;object_key:string;expires_at:string;stop_requested_at?:string|null;participant_consent_required?:boolean|null};
 const roomName=(meeting:string)=>`wk-${meeting}`;
@@ -37,9 +41,10 @@ async function permittedParticipant(db:Db,actor:Actor,employee:string,p:Policy){
   const person=await colleague(db,actor,employee);if(person.employment_status==="Ended")return fail(404,"Participant is unavailable.");
 }
 async function meetingFor(db:Db,actor:Actor,target:string,lock=false){
-  const m=await one<Meeting>(db,`SELECT m.*,p.requested_at,p.admitted_at,p.removed_at,p.can_publish,p.can_share,p.co_host,p.recording_consent FROM meetings m
+  const m=await one<Meeting>(db,`SELECT m.*,p.requested_at,p.admitted_at,p.removed_at,p.can_publish,p.can_share,p.co_host,p.recording_consent${staffInstantCallsEnabled()?",p.instant_invited,p.instant_response":""} FROM meetings m
     JOIN meeting_members p ON p.meeting_id=m.id WHERE m.id=? AND m.org_id=? AND p.employee_id=? ${lock?"FOR UPDATE OF m":""}`,target,actor.org_id,actor.id);
   if(!m||m.removed_at||m.provider!=="livekit"||(actor.role==="guest"&&!(await policy(db,actor.org_id)).external_meetings))return fail(404,"Meeting is unavailable.");
+  requireStaffFeature(actor,m.mode==="Audio"?"audio":"video");
   return m;
 }
 function assertScheduled(m:Meeting){
@@ -81,16 +86,17 @@ async function closeMeeting(db:Db,m:Meeting,reason:string,actor?:Actor){
 }
 export async function meetings(db:Db,actor:Actor){
   const p=await policy(db,actor.org_id);if(actor.role==="guest"&&!p.external_meetings)return [];
-  return all<Row>(db,`SELECT m.id,m.title,m.starts_at,m.ends_at,m.started_at,m.ended_at,m.mode,m.waiting_room,m.organizer_id,m.cancelled_at,m.locked_at,m.recording_enabled,e.name AS organizer,
-    p.requested_at,p.admitted_at,p.co_host FROM meetings m JOIN meeting_members p ON p.meeting_id=m.id JOIN employees e ON e.id=m.organizer_id
+  const rows=await all<Row>(db,`SELECT m.id,m.title,m.starts_at,m.ends_at,m.started_at,m.ended_at,m.mode,m.waiting_room,m.organizer_id,m.cancelled_at,m.locked_at,m.recording_enabled,e.name AS organizer,
+    p.requested_at,p.admitted_at,p.co_host${staffInstantCallsEnabled()?",p.instant_invited,p.instant_response,m.instant_invitation_expires_at,m.end_reason":""} FROM meetings m JOIN meeting_members p ON p.meeting_id=m.id JOIN employees e ON e.id=m.organizer_id
     WHERE m.org_id=? AND p.employee_id=? AND p.removed_at IS NULL AND m.provider='livekit' ORDER BY m.starts_at DESC LIMIT 100`,actor.org_id,actor.id);
+  return rows.filter(row=>staffFeatureAllowed(actor,row.mode==="Audio"?"audio":"video"));
 }
 export async function meetingViews(db:Db,actor:Actor){
   const p=await policy(db,actor.org_id),staff=await teamOptions(db,actor);
   if(isAdmin(actor)&&p.external_meetings)staff.push(...await all<Row>(db,"SELECT id,name || ' (guest)' AS name FROM employees WHERE org_id=? AND status='Active' AND employment_status<>'Ended' AND role='guest' ORDER BY name",actor.org_id));
   const [rows,provider,storage]=await Promise.all([meetings(db,actor),liveKitSettings(db).then(()=>true,()=>false),integrationSettings(db,'recording-storage')]);
   const recording=managementRecordingEnabled()?await organizationRecordingPolicy(db,actor.org_id,p):null;
-  const mayConfigure=!!recording&&canManageRecordingPolicy(actor);
+  const mayConfigure=!!recording&&canManageRecordingPolicy(actor)&&staffFeatureAllowed(actor,"recording","configure");
   const guestPolicy=meetingInvitesEnabled()?await externalGuestPolicy(db,actor.org_id):null;
   const guestInvites=guestPolicy?{canInvite:!!guestPolicy.external_meetings&&await canInviteMeetingGuests(db,actor),canConfigure:canConfigureMeetingGuests(actor),admission:guestPolicy.external_guest_admission,emailConfigured:await meetingInvitationEmailConfigured(db)}:undefined;
   return json({rows,staff,guestInvites,guestMeetings:!!p.external_meetings,provider:!!provider,recordingStorage:!!storage,meetingPolicy:isAdmin(actor)?p:{recording_policy:p.recording_policy,recording_retention_days:p.recording_retention_days},
@@ -123,9 +129,9 @@ export async function meetingDetail(db:Db,actor:Actor,target:string){
   let m=await meetingFor(db,actor,target);await syncRoom(db,m);m=await meetingFor(db,actor,target);
   const p=await policy(db,actor.org_id),host=hostFor(actor,m);
   const members=await all(db,`SELECT p.employee_id AS id,e.name,e.role,p.requested_at,p.admitted_at,p.removed_at,p.co_host,p.can_publish,p.can_share,p.recording_consent,
-    EXISTS(SELECT 1 FROM meeting_attendance a WHERE a.meeting_id=p.meeting_id AND a.employee_id=p.employee_id AND a.left_at IS NULL) AS connected
+    EXISTS(SELECT 1 FROM meeting_attendance a WHERE a.meeting_id=p.meeting_id AND a.employee_id=p.employee_id AND a.left_at IS NULL) AS connected${staffInstantCallsEnabled()&&(host||actor.id===m.organizer_id)?",p.instant_invited,p.instant_response":""}
     FROM meeting_members p JOIN employees e ON e.id=p.employee_id WHERE p.meeting_id=? ORDER BY e.name`,m.id);
-  const recordings=host||isAdmin(actor)?await all(db,"SELECT id,status,started_at,ended_at,expires_at,deleted_at FROM meeting_recordings WHERE meeting_id=? ORDER BY created_at DESC",m.id):[];
+  const recordings=(host||isAdmin(actor))&&staffFeatureAllowed(actor,"recording")?await all(db,"SELECT id,status,started_at,ended_at,expires_at,deleted_at FROM meeting_recordings WHERE meeting_id=? ORDER BY created_at DESC",m.id):[];
   const report=host||isAdmin(actor)?[...await attendanceRows(db,m.id),...await guestAttendance(db,m)]:[];
   const externalGuests=await guestRoster(db,m,host||isAdmin(actor));
   const active=await activeRecording(db,m.id);
@@ -135,7 +141,9 @@ export async function meetingDetail(db:Db,actor:Actor,target:string){
   const canRecord=canStart&&(!settings.host_approval||request?.status==="Approved");
   const recordingBlocker=canRecord&&!active&&m.started_at&&!m.ended_at&&!m.cancelled_at&&m.ends_at>now()?await recordingConsentBlocker(db,m,settings.participant_consent):null;
   const canReviewConsent=host||isAdmin(actor)||!managementRecordingEnabled();
+  const instantFeature=m.mode==="Audio"?"audio":"video";
   return json({meeting:m,members:canReviewConsent?members:members.map(member=>member.id===actor.id?member:{...member,recording_consent:null}),
+    canAcceptInstant:!!m.instant_invited&&staffFeatureAllowed(actor,instantFeature,"approve"),canDeclineInstant:!!m.instant_invited&&staffFeatureAllowed(actor,instantFeature,"reject"),
     externalGuests:canReviewConsent?externalGuests:externalGuests.map(guest=>({...guest,recording_consent:null})),
     recordings,attendance:report,host,canRecord,recordingBlocker,recordingActive:!!active,
     recordingStatus:active?.status??null,stopPending:!!active?.stop_requested_at,
@@ -162,6 +170,9 @@ export async function attendanceReport(db:Db,actor:Actor,target:string){
 }
 export async function meetingAction(db:Db,actor:Actor,action:string,data:Record<string,unknown>,requestOrigin?:string){
   await throttle(db,`calls:${actor.id}`,120,60000);
+  if(action.startsWith("record")||action==="recording-policy")requireStaffFeature(actor,"recording",action==="recording-policy"?"configure":action.includes("download")?"download":workspaceAction(action));
+  if(action==="schedule"||action==="reschedule"||action==="cancel"||action.startsWith("guest-"))requireStaffFeature(actor,"meetings",workspaceAction(action));
+  if(action==="schedule"||action==="start")requireStaffFeature(actor,data.mode==="Audio"?"audio":"video","create");
   if(action==="recording-policy"){
     const affected=await saveRecordingPolicy(db,actor,data);
     for(const meeting of affected.slice(0,1))try{await retryRecordingStop(db,meeting);}catch{/* Scheduled maintenance will retry the durable stop request. */}
@@ -229,6 +240,12 @@ export async function meetingAction(db:Db,actor:Actor,action:string,data:Record<
       ...(managementRecordingEnabled()?[stmt(tx,"UPDATE meetings SET recording_category=? WHERE id=?",recordingCategory,target)]:[]),
       ...[actor.id,...participants].map(person=>stmt(tx,"INSERT INTO meeting_members (id,meeting_id,employee_id) VALUES (?,?,?)",id(),target,person)),
       ...participants.map(person=>notify(tx,person,action==="start"?"Incoming call":"Meeting scheduled",title,linkTo(target))),audit(tx,actor,action==="start"?"Instant call created":"Meeting scheduled","meeting",target)]);
+      if(action==="start"&&participants.length&&staffInstantCallsEnabled()){
+        const expiresAt=new Date(Date.now()+instantCallInvitationLifetime).toISOString();
+        await run(tx,"UPDATE meetings SET instant_invitation_expires_at=? WHERE id=?",expiresAt,target);
+        await run(tx,`UPDATE meeting_members p SET instant_invited=true FROM employees e
+          WHERE p.meeting_id=? AND p.employee_id=e.id AND e.org_id=? AND p.employee_id<>? AND e.role<>'guest'`,target,actor.org_id,actor.id);
+      }
       if(details){
         const meeting=await one<GuestMeeting>(tx,"UPDATE meetings SET guest_description=?,guest_instructions=?,guest_time_zone=? WHERE id=? RETURNING *",details.description,details.instructions,details.zone,target);
         if(!meeting)return fail(503,"Meeting details could not be saved.");
@@ -252,8 +269,14 @@ export async function meetingAction(db:Db,actor:Actor,action:string,data:Record<
   const response=await db.transaction(async tx=>{
     if(meetingInvitesEnabled()&&["guest-invite","guest-resend","guest-link"].includes(action))await one(tx,"SELECT id FROM organizations WHERE id=? FOR SHARE",actor.org_id);
     const m=await meetingFor(tx,actor,target,true),p=await policy(tx,actor.org_id),host=hostFor(actor,m);
+    requireStaffFeature(actor,m.mode==="Audio"?"audio":"video",workspaceAction(action));
+    if((action==="accept"||action==="decline")&&staffInstantCallsEnabled()){
+      await decideStaffCall(tx,actor,target,action==="accept"?"Accepted":"Declined");
+      return json({ok:true,message:action==="accept"?"Invitation accepted. Check your devices before joining.":"Call declined."});
+    }
     if(meetingInvitesEnabled()&&action==="reschedule"){
       if(!host||actor.role==="guest")return fail(403,"Only an internal host can reschedule a meeting.");
+      if(m.instant_invitation_expires_at)return fail(409,"Schedule a new meeting to move an instant call to a later time.");
       return rescheduleGuestMeeting(tx,actor,m,data);
     }
     if(meetingInvitesEnabled()&&["guest-invite","guest-admit","guest-revoke","guest-permissions","guest-resend","guest-link"].includes(action)){
@@ -326,6 +349,7 @@ export async function meetingAction(db:Db,actor:Actor,action:string,data:Record<
       const external=meetingInvitesEnabled()?await one<{n:number}>(tx,"SELECT count(*)::int AS n FROM staff_meeting_guests WHERE meeting_id=? AND org_id=? AND revoked_at IS NULL AND rsvp<>'Declined'",target,m.org_id):null;
       if((count?.n??0)+(external?.n??0)>=100)return fail(409,"This meeting supports up to 100 invited participants.");
       await run(tx,`INSERT INTO meeting_members (id,meeting_id,employee_id) VALUES (?,?,?) ON CONFLICT(meeting_id,employee_id) DO UPDATE SET removed_at=NULL,requested_at=NULL,admitted_at=NULL,co_host=0,can_publish=1,can_share=1,recording_consent=NULL,consent_at=NULL`,id(),target,person);
+      if(staffInstantCallsEnabled()&&m.instant_invitation_expires_at)await run(tx,"UPDATE meeting_members SET instant_invited=false WHERE meeting_id=? AND employee_id=?",target,person);
       await notify(tx,person,"Meeting invitation",m.title,linkTo(target)).run();await audit(tx,actor,"Meeting participant invited","meeting",`${target}/${person}`).run();return json({ok:true,message:"Participant invited."});
     }
     if(["admit","deny","remove","permissions","mute"].includes(action)){
@@ -366,9 +390,12 @@ export async function meetingAction(db:Db,actor:Actor,action:string,data:Record<
     }
     if(action==="leave"){
       if(m.provider_room)await removeRemote(tx,m.provider_room,actor.id);
+      const result=await run(tx,"UPDATE meeting_attendance SET left_at=?,reason='Left call' WHERE meeting_id=? AND employee_id=? AND left_at IS NULL",now(),target,actor.id);
+      if(result.count)await audit(tx,actor,"Left meeting","meeting",target).run();
       return json({ok:true});
     }
     if(action!=="join")return fail(404,"Meeting action unavailable.");
+    if(m.instant_invited&&m.instant_response!=="Accepted")return fail(409,m.instant_response==="Declined"?"You declined this call. Ask your host for a new invitation.":m.instant_invitation_expires_at&&m.instant_invitation_expires_at<=now()?"The call invitation has expired. Ask your host for a new invitation.":"Accept the call invitation before joining.");
     if(m.locked_at&&!host)return fail(409,"The host has locked this meeting.");
     const settings=await liveKitSettings(tx);
     const recording=await activeRecording(tx,target);
@@ -582,8 +609,9 @@ export async function liveKitWebhook(db:Db,request:Request){
   return json({ok:true});
 }
 export async function maintainMeetings(db:Db){
+  const missed=await closeUnansweredStaffCalls(db,meetingInvitesEnabled());
   const overdue=await all<Meeting>(db,"SELECT * FROM meetings WHERE provider='livekit' AND ended_at IS NULL AND cancelled_at IS NULL AND (provider_room IS NOT NULL OR ends_at<=?) ORDER BY ends_at LIMIT 100",now());
-  let ended=0,deleted=0;const errors:string[]=[];
+  let ended=missed,deleted=0;const errors:string[]=[];
   for(const m of overdue)try{if(m.ends_at<=now()){await db.transaction(tx=>closeMeeting(tx,m,"Scheduled time reached"));ended++;}else await syncRoom(db,m);}catch{errors.push(`meeting:${m.id}`);}
   const processing=await all<{meeting_id:string;provider_room:string}>(db,"SELECT DISTINCT r.meeting_id,m.provider_room FROM meeting_recordings r JOIN meetings m ON m.id=r.meeting_id WHERE r.status IN ('Starting','Active','Stopping') AND m.provider_room IS NOT NULL LIMIT 100");
   for(const item of processing)try{

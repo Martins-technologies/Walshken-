@@ -9,14 +9,14 @@ import { holidayDataset, holidaysEnabled } from "./holiday-access";
 import { documentsEnabled } from "./document-access";
 import { staffReadinessEnabled } from "./staff-permissions";
 
-export async function recordSignInFailure(db: Db, account: string, status: number) {
+export async function recordSignInFailure(db: Db, account: string, status: number, employeeId?: string, username = false) {
   if (!staffReadinessEnabled() || ![401,429].includes(status)) return;
-  const fingerprint = await digest(`staff-auth:${account}`);
+  const fingerprint = await digest(`staff-auth:${employeeId ?? account}`);
   const at = now();
   const cutoff = new Date(Date.now() - 15 * 60_000).toISOString();
   await db.transaction(async tx => {
     await one(tx,"SELECT id FROM organizations WHERE id=? FOR UPDATE",orgId);
-    const employee = await one<{id:string}>(tx,"SELECT id FROM employees WHERE org_id=? AND email=?",orgId,account);
+    const employee = await one<{id:string}>(tx,`SELECT id FROM employees WHERE org_id=? AND ${employeeId ? "id" : username ? "login_username" : "email"}=?`,orgId,employeeId ?? account);
     const action = status === 429 ? "Sign-in rate limited" : "Sign-in failed";
     const recent = await one<{n:number}>(tx,`SELECT count(*)::int AS n FROM staff_security_events
       WHERE org_id=? AND fingerprint=? AND created_at>=? AND action=?`,orgId,fingerprint,cutoff,action);

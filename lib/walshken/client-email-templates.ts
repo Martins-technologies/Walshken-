@@ -1,3 +1,5 @@
+import {renderWalshkenEmail} from "./resend";
+
 export const clientNoticeTypes = [
   "security","case","document","payment","invoice","agreement","call","announcement","appointment","payment-reminder","meeting-reminder",
 ] as const;
@@ -14,7 +16,9 @@ const subjects:Record<ClientNoticeType,string>={
   agreement:"Walshken agreement update",call:"Walshken call activity",announcement:"A new announcement from Walshken",
   appointment:"Walshken appointment update","payment-reminder":"Walshken payment reminder","meeting-reminder":"Walshken meeting reminder",
 };
-export function clientNoticeEmail(kind:ClientNoticeType,origin:string){
+export function clientNoticeEmail(kind:ClientNoticeType,origin:string,legacyAttempt=false){
   const body=kind==="security"?"An account security event occurred. Review it in your client portal.":"Sign in to your Walshken client portal to see the details.";
-  return {subject:subjects[kind],text:body+"\n\n"+origin+links[kind]};
+  if (legacyAttempt) return {subject:subjects[kind],text:body+"\n\n"+origin+links[kind]};
+  return renderWalshkenEmail(subjects[kind],[body],{label:"Open your client portal",url:new URL(links[kind],origin).href},
+    kind==="security"?"If you do not recognize this activity, contact Walshken support.":"Manage email updates in your notification preferences.");
 }

@@ -187,8 +187,9 @@ export async function guestRoster(db: Db, m: GuestMeeting, host: boolean) {
     CASE WHEN ?=1 THEN e.status ELSE NULL END AS delivery,CASE WHEN ?=1 THEN e.error_code ELSE NULL END AS delivery_error,
     CASE WHEN ?=1 THEN e.event_type ELSE NULL END AS delivery_event,
     EXISTS(SELECT 1 FROM staff_meeting_guest_presence a WHERE a.guest_id=g.id AND a.left_at IS NULL AND a.joined_at IS NOT NULL) AS connected
-    FROM staff_meeting_guests g LEFT JOIN LATERAL (SELECT status,error_code,event_type FROM staff_meeting_guest_emails
-    WHERE guest_id=g.id AND (event_type<>'Reminder' OR status='Sent') ORDER BY created_at DESC,id DESC LIMIT 1) e ON true
+    FROM staff_meeting_guests g LEFT JOIN LATERAL (SELECT COALESCE(receipt.state,mail.status) AS status,mail.error_code,mail.event_type
+      FROM staff_meeting_guest_emails mail LEFT JOIN walshken_email_receipts receipt ON receipt.receipt_id=mail.provider_id
+      WHERE mail.guest_id=g.id AND (mail.event_type<>'Reminder' OR mail.status='Sent') ORDER BY mail.created_at DESC,mail.id DESC LIMIT 1) e ON true
     WHERE g.meeting_id=? AND g.org_id=? ORDER BY g.created_at,g.id`, host?1:0,host?1:0,host?1:0,host?1:0,host?1:0,m.id,m.org_id);
 }
 
