@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import {randomBytes,randomUUID} from "node:crypto";
+import {createHash,randomBytes,randomUUID} from "node:crypto";
 import {copyFileSync,mkdirSync,mkdtempSync,rmSync,symlinkSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
@@ -13,7 +13,7 @@ const root=process.cwd(), sandbox=mkdtempSync(join(tmpdir(),"walshken-client-ide
 symlinkSync(join(root,"drizzle"),join(sandbox,"drizzle"),"dir");
 const migrations=join(sandbox,"supabase","migrations");
 mkdirSync(migrations,{recursive:true});
-for(const migration of ["20261125231710_staff_unit_memberships.sql","20261127090000_client_identity.sql","20261127090200_client_cases.sql","20261128105000_client_preferences_and_mfa.sql"]){
+for(const migration of ["20261125231710_staff_unit_memberships.sql","20261127090000_client_identity.sql","20261127090200_client_cases.sql","20261128105000_client_preferences_and_mfa.sql","20261201000050_communication_email_delivery.sql"]){
  copyFileSync(join(root,"supabase","migrations",migration),join(migrations,migration));
 }
 process.chdir(sandbox);
@@ -150,12 +150,19 @@ try {
  assert(!(await request("notifications",200)).notifications.some(item=>item.id===otherNotice));
  await request("notification-read",200,{id:noticeId});
  assert((await request("notifications",200)).notifications.find(item=>item.id===noticeId).readAt);
+ const legacyTransport=createHash("sha256").update("re_test_client_mocked\nstaff@notify.walshken.test\n"+origin).digest("hex");
+ await run(db,"UPDATE client_notifications SET delivery='Retry',attempts=1,transport_digest=?,available_at=? WHERE id=?",legacyTransport,beyond(-1000),noticeId);
  providerStatus=429;
  const retry=await processClientNotificationEmails(db,15_000);
  assert(retry.retry>0);
  await run(db,"UPDATE client_notifications SET available_at=? WHERE delivery='Retry'",beyond(-100));
  providerStatus=200;
  assert((await processClientNotificationEmails(db,15_000)).accepted>0);
+ const legacyRetries=outgoing.filter(row=>row.id==="walshken-client-notice/"+noticeId);
+ assert.equal(legacyRetries.length,2);
+ assert.deepEqual(legacyRetries[0],legacyRetries[1]);
+ assert.equal(legacyRetries[0].text,"Sign in to your Walshken client portal to see the details.\n\n"+origin+"/customer/cases");
+ assert.equal(legacyRetries[0].html,undefined);
  const securityOut=outgoing.find(row=>row.id.startsWith("walshken-client-notice/"));
  assert(securityOut&&!securityOut.text.includes(details.passportNumber));
  assert(!outgoing.some(row=>row.text.includes(announcement.body)));

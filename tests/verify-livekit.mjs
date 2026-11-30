@@ -15,6 +15,8 @@ const invitationMigration="20261126045000_management_meeting_invitations.sql";
 copyFileSync(join(process.cwd(),"supabase","migrations",invitationMigration),join(migrations,invitationMigration));
 const reminderMigration="20261126091500_staff_meeting_internal_reminders.sql";
 copyFileSync(join(process.cwd(),"supabase","migrations",reminderMigration),join(migrations,reminderMigration));
+for(const migration of ["20261127090000_client_identity.sql","20261201000050_communication_email_delivery.sql"])
+  copyFileSync(join(process.cwd(),"supabase","migrations",migration),join(migrations,migration));
 process.chdir(sandbox);
 process.on("exit", () => rmSync(sandbox, { recursive: true, force: true }));
 process.env.WALSHKEN_ADMIN_EMAIL="admin@walshken.test";

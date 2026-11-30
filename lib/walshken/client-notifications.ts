@@ -1,6 +1,7 @@
 import {createHash} from "node:crypto";
 import {clientEmailOrigin,clientEmailSender,sendClientEmail} from "./client-email";
 import {clientNoticeEmail,type ClientNoticeType} from "./client-email-templates";
+import {resendBackoff} from "./resend";
 import {clientPortalEnabled} from "./client-feature";
 import {all,fail,id,json,now,one,run,str,type Db} from "./server";
 
@@ -33,8 +34,9 @@ export async function notifyClient(db: Db, customerId: string, notice: Notice) {
 
 export async function clientNotifications(db: Db, customerId: string) {
   const [notifications, count, preference] = await Promise.all([
-    all(db, `SELECT id,type,title,body,href,created_at AS "createdAt",read_at AS "readAt",COALESCE(provider_delivery,delivery) AS delivery FROM client_notifications
-      WHERE customer_id=? ORDER BY created_at DESC,id DESC LIMIT 100`, customerId),
+    all(db, `SELECT n.id,n.type,n.title,n.body,n.href,n.created_at AS "createdAt",n.read_at AS "readAt",COALESCE(e.state,n.provider_delivery,n.delivery) AS delivery
+      FROM client_notifications n LEFT JOIN walshken_email_receipts e ON e.receipt_id=n.provider_receipt
+      WHERE n.customer_id=? ORDER BY n.created_at DESC,n.id DESC LIMIT 100`, customerId),
     one<{n:number}>(db, "SELECT COUNT(*)::int AS n FROM client_notifications WHERE customer_id=? AND read_at IS NULL", customerId),
     one<{email:number}>(db, "SELECT email FROM client_notification_preferences WHERE customer_id=?", customerId),
   ]);
@@ -68,7 +70,8 @@ export async function processClientNotificationEmails(db: Db, budget = 9_000) {
   if (!clientPortalEnabled() || budget < 2_000) return result;
   const [sender, origin] = await Promise.all([clientEmailSender(db).catch(() => null), Promise.resolve(clientEmailOrigin())]);
   if (!sender || !origin) return result;
-  const transport = createHash("sha256").update(sender.apiKey+"\n"+sender.from+"\n"+origin).digest("hex");
+  const legacyTransport = createHash("sha256").update(sender.apiKey+"\n"+sender.from+"\n"+origin).digest("hex");
+  const transport = createHash("sha256").update(legacyTransport+"\nemail-v2").digest("hex");
   const until = Date.now() + budget;
   for (let index = 0; index < 5 && Date.now() + 1_500 < until; index++) {
     const stamp = now(), lease = id();
@@ -91,19 +94,20 @@ export async function processClientNotificationEmails(db: Db, budget = 9_000) {
       await finish("Suppressed");
       continue;
     }
-    if (job.attempts>=5 || job.transport_digest && job.transport_digest!==transport) {
+    const legacyAttempt = job.transport_digest===legacyTransport;
+    if (job.attempts>=5 || job.transport_digest && job.transport_digest!==transport && !legacyAttempt) {
       await finish("Failed");
       result.failed++;
       continue;
     }
     const to = job.mail_to ?? customer.email;
     const delivery = await run(db,`UPDATE client_notifications SET attempts=attempts+1,mail_to=?,transport_digest=?
-      WHERE id=? AND lease_token=? AND delivery='Processing'`, to,transport,job.id,job.lease_token);
+      WHERE id=? AND lease_token=? AND delivery='Processing'`, to,legacyAttempt?legacyTransport:transport,job.id,job.lease_token);
     if (!delivery.count) continue;
-    const sent = await sendClientEmail(sender,to,clientNoticeEmail(job.type,origin),"walshken-client-notice/"+job.id);
+    const sent = await sendClientEmail(sender,to,clientNoticeEmail(job.type,origin,legacyAttempt),"walshken-client-notice/"+job.id);
     if (sent.receipt) {await finish("Accepted",sent.receipt);result.accepted++;}
     else if (sent.retryable && job.attempts<4) {
-      await finish("Retry",null,new Date(Date.now()+60_000*2**job.attempts).toISOString());
+      await finish("Retry",null,new Date(Date.now()+resendBackoff(job.attempts,sent.retryAfterMs)).toISOString());
       result.retry++;
     } else {await finish("Failed");result.failed++;}
   }

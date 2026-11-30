@@ -31,6 +31,7 @@ if(process.env.WALSHKEN_TEST_FINAL_OPS==="1") copyFileSync(join(process.cwd(),"s
 if(process.env.WALSHKEN_TEST_FINAL_OPS==="1") {
   copyFileSync(join(process.cwd(),"supabase/migrations/20261125231710_staff_unit_memberships.sql"),join(sandbox,"drizzle/0021_staff_units.sql"));
   copyFileSync(join(process.cwd(),"supabase/migrations/20261126041500_project_assignments_and_deliverables.sql"),join(sandbox,"drizzle/0022_projects.sql"));
+  copyFileSync(join(process.cwd(),"supabase/migrations/20261201111501_project_conversation_memberships.sql"),join(sandbox,"drizzle/0022a_project_conversations.sql"));
 }
 const repository=process.cwd();
 process.chdir(sandbox);

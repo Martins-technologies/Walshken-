@@ -5,6 +5,24 @@ import { verifyStaffMfa } from "./staff-mfa";
 import { passwordHash, passwordMatches } from "./passwords";
 import { divisions, homepage } from "./catalog";
 import { type Actor, type Db, audit, database, digest, email, expiredSession, fail, id, issueSession, json, now, one, orgId, run, stmt, str, throttle } from "./server";
+import { loginUsernamePattern, protectedStaffRole, staffIdentityEnabled } from "./staff-identity-policy";
+
+type StaffCredential = Actor & { password_hash: string; temporary_password_expires_at?: string | null };
+
+function staffIdentifier(value: unknown, identity: boolean) {
+  const input = str(value, "work email or username", 254).toLowerCase();
+  if (!identity || input.includes("@")) return { input: email(input), username: false };
+  if (!loginUsernamePattern.test(input)) return fail(400, "Enter a valid work email or username.");
+  return { input, username: true };
+}
+
+function newStaffPassword(current: string, data: Record<string, unknown>) {
+  const { newPassword, confirmPassword } = data;
+  if (typeof newPassword !== "string" || newPassword.length < 12 || newPassword.length > 160) return fail(400, "Use a new password between 12 and 160 characters.");
+  if (newPassword !== confirmPassword) return fail(400, "The new passwords must match.");
+  if (newPassword === current) return fail(400, "Choose a different password.");
+  return newPassword;
+}
 
 async function codeMatches(input: string, expected: string) {
   const [a,b] = await Promise.all([digest(input),digest(expected)]);
@@ -14,24 +32,43 @@ export const setupAllowed = () => Boolean(process.env.WALSHKEN_ADMIN_EMAIL && (p
 
 export async function login(request: Request, action: string, data: Record<string, unknown>) {
   const db = database();
-  const mailbox = email(data.email);
+  const identity = staffIdentityEnabled();
+  const { input: mailbox, username } = staffIdentifier(data.identifier ?? data.email, identity && action !== "bootstrap");
+  const identifierColumn = username ? "login_username" : "email";
+  const invalidPassword = identity ? "Username, email or password is incorrect." : "Email or password is incorrect.";
+  const invalidRecovery = identity ? "Sign-in name or recovery code is incorrect." : "Email or recovery code is incorrect.";
   const password = data.password;
   if (typeof password !== "string" || !password || password.length > 160) return fail(400,"Enter a valid password.");
   const ip = request.headers.get("x-vercel-forwarded-for") ?? "local";
-  if (action === "login") {
+  const accountThrottle = identity ? `staff-identifier:${await digest(mailbox)}` : `login-email:${mailbox}`;
+  if (action === "login" || (identity && action === "first-password")) {
+    let employeeId: string | undefined;
     try {
       await throttle(db, `login-ip:${ip}`, 240, 300_000);
-      await throttle(db, `login-email:${mailbox}`, 6, 300_000);
-      const actor = await one<Actor & { password_hash: string }>(db, "SELECT e.*,c.password_hash FROM employees e JOIN credentials c ON c.employee_id=e.id WHERE e.email=?", mailbox);
-      if (!await passwordMatches(password, actor?.password_hash) || !actor || actor.status !== "Active" || actor.employment_status === "Ended") return fail(401,"Email or password is incorrect.");
+      await throttle(db, accountThrottle, 6, 300_000);
+      const actor = await one<StaffCredential>(db, `SELECT e.*,c.password_hash,to_jsonb(c)->>'temporary_password_expires_at' AS temporary_password_expires_at
+        FROM employees e JOIN credentials c ON c.employee_id=e.id WHERE e.org_id=? AND e.${identifierColumn}=?`, orgId, mailbox);
+      employeeId = actor?.id;
+      if (identity && actor) await throttle(db, `staff-credential:${actor.id}`, 10, 300_000);
+      if (!await passwordMatches(password, actor?.password_hash) || !actor || actor.status !== "Active" || actor.employment_status === "Ended") return fail(401,invalidPassword);
+      if (action === "first-password") return await replaceTemporaryPassword(db, actor, password, data);
+      if (actor.temporary_password_expires_at) {
+        if (!identity) return fail(401,"Ask your administrator to reset your staff access.");
+        if (actor.temporary_password_expires_at <= now()) return fail(401, "This temporary password expired. Ask your administrator to issue a new one.");
+        return json({ passwordChangeRequired: true }, 428);
+      }
+      if (identity && protectedStaffRole(actor.role) && (typeof data.mfaCode !== "string" || !data.mfaCode.trim()) &&
+        await one(db,"SELECT employee_id FROM staff_mfa WHERE employee_id=? AND confirmed_at IS NOT NULL",actor.id)) {
+        return json({ authenticatorRequired: true }, 428);
+      }
       return await issueSession(request,db,actor,actor.password_hash,tx=>verifyStaffMfa(tx,actor.id,data.mfaCode));
     } catch (error) {
-      if (error instanceof AppError) await recordSignInFailure(db,mailbox,error.status);
+      if (error instanceof AppError) await recordSignInFailure(db,mailbox,error.status,employeeId,username);
       throw error;
     }
   }
   await throttle(db, `login-ip:${ip}`, 240, 300_000);
-  await throttle(db, `login-email:${mailbox}`, 6, 300_000);
+  await throttle(db, accountThrottle, 6, 300_000);
 
   if (password.length < 12) return fail(400, "Use a password with at least 12 characters.");
   const code = str(data.code, "setup code", 180);
@@ -61,17 +98,18 @@ export async function login(request: Request, action: string, data: Record<strin
   if (action === "recover") {
     const normalized = code.toLowerCase();
     if (!/^[a-f0-9]{24}$/.test(normalized)) return fail(400,"Enter an unused recovery code.");
-    const prior = await one<Actor>(db,"SELECT * FROM employees WHERE email=? AND status='Active' AND employment_status<>'Ended'",mailbox);
-    if (!prior) return fail(403,"Email or recovery code is incorrect.");
+    const prior = await one<Actor>(db,`SELECT * FROM employees WHERE org_id=? AND ${identifierColumn}=? AND status='Active' AND employment_status<>'Ended'`,orgId,mailbox);
+    if (!prior) return fail(403,invalidRecovery);
+    if (identity) await throttle(db, `staff-credential:${prior.id}`, 10, 300_000);
     const hash = await passwordHash(password);
     const at = now();
     await db.transaction(async (tx) => {
-      await one(tx,"SELECT employee_id FROM credentials WHERE employee_id=? FOR UPDATE",prior.id);
-      const active = await one(tx,"SELECT id FROM employees WHERE id=? AND email=? AND status='Active' AND employment_status<>'Ended' FOR UPDATE",prior.id,mailbox);
-      if (!active) return fail(403,"Email or recovery code is incorrect.");
+      const existing=await one<{pending:string|null}>(tx,"SELECT to_jsonb(c)->>'temporary_password_expires_at' AS pending FROM credentials c WHERE c.employee_id=? FOR UPDATE",prior.id);
+      const active = await one(tx,`SELECT id FROM employees WHERE id=? AND ${identifierColumn}=? AND status='Active' AND employment_status<>'Ended' FOR UPDATE`,prior.id,mailbox);
+      if (!active) return fail(403,invalidRecovery);
       const used = await run(tx,"DELETE FROM staff_recovery_codes WHERE employee_id=? AND code_hash=?",prior.id,await digest(normalized));
-      if (used.count!==1) return fail(403,"Email or recovery code is incorrect.");
-      await run(tx,"UPDATE credentials SET password_hash=?,updated_at=? WHERE employee_id=?",hash,at,prior.id);
+      if (used.count!==1) return fail(403,invalidRecovery);
+      await run(tx,`UPDATE credentials SET password_hash=?,updated_at=?${identity || existing?.pending ? ",temporary_password_expires_at=NULL" : ""} WHERE employee_id=?`,hash,at,prior.id);
       await run(tx,"UPDATE sessions SET ended_at=? WHERE employee_id=? AND ended_at IS NULL",at,prior.id);
       await run(tx,"UPDATE invitations SET consumed_at=? WHERE employee_id=? AND consumed_at IS NULL",at,prior.id);
       await audit(tx,prior,"Password reset with recovery code","identity",prior.id).run();
@@ -81,18 +119,18 @@ export async function login(request: Request, action: string, data: Record<strin
 
   const codeHash = await digest(code);
   const invite = await one<{ id: string; employee_id: string }>(db, `SELECT i.id,i.employee_id FROM invitations i JOIN employees e ON e.id=i.employee_id
-    WHERE i.code_hash=? AND i.consumed_at IS NULL AND i.expires_at>? AND e.email=? AND e.status='Active' AND e.employment_status<>'Ended'`, codeHash, now(), mailbox);
+    WHERE i.code_hash=? AND i.consumed_at IS NULL AND i.expires_at>? AND e.org_id=? AND e.${identifierColumn}=? AND e.status='Active' AND e.employment_status<>'Ended'`, codeHash, now(), orgId, mailbox);
   if (!invite) return fail(403, "The invitation is invalid or has expired.");
   const hash = await passwordHash(password);
   const consumed = now();
   await db.transaction(async (tx) => {
-    const existing = await one(tx,"SELECT employee_id FROM credentials WHERE employee_id=? FOR UPDATE",invite.employee_id);
-    const active = await one(tx,"SELECT id FROM employees WHERE id=? AND email=? AND status='Active' AND employment_status<>'Ended' FOR UPDATE",invite.employee_id,mailbox);
+    const existing = await one<{pending:string|null}>(tx,"SELECT to_jsonb(c)->>'temporary_password_expires_at' AS pending FROM credentials c WHERE c.employee_id=? FOR UPDATE",invite.employee_id);
+    const active = await one(tx,`SELECT id FROM employees WHERE id=? AND ${identifierColumn}=? AND status='Active' AND employment_status<>'Ended' FOR UPDATE`,invite.employee_id,mailbox);
     if (!active) return fail(403,"The invitation is invalid or has expired.");
     const changed = await run(tx,"UPDATE invitations SET consumed_at=? WHERE id=? AND consumed_at IS NULL AND expires_at>?",consumed,invite.id,consumed);
     if (!changed.count) return fail(409, "This invitation was already used.");
     await run(tx, `INSERT INTO credentials (employee_id,password_hash) VALUES (?,?)
-      ON CONFLICT(employee_id) DO UPDATE SET password_hash=excluded.password_hash,updated_at=excluded.updated_at`, invite.employee_id, hash);
+      ON CONFLICT(employee_id) DO UPDATE SET password_hash=excluded.password_hash,updated_at=excluded.updated_at${identity || existing?.pending ? ",temporary_password_expires_at=NULL" : ""}`, invite.employee_id, hash);
     await run(tx, "UPDATE employees SET activated_at=COALESCE(activated_at,?) WHERE id=?",consumed,invite.employee_id);
     await run(tx, "UPDATE sessions SET ended_at=? WHERE employee_id=? AND ended_at IS NULL", consumed, invite.employee_id);
     await run(tx,`INSERT INTO audit (id,org_id,actor_id,action,entity,target_id)
@@ -101,16 +139,31 @@ export async function login(request: Request, action: string, data: Record<strin
   return json({ ok: true, signInRequired: true });
 }
 
+async function replaceTemporaryPassword(db: Db, actor: StaffCredential, current: string, data: Record<string, unknown>) {
+  if (!actor.temporary_password_expires_at || actor.temporary_password_expires_at <= now()) return fail(401, "Use a valid temporary password issued by your administrator.");
+  const changed = await passwordHash(newStaffPassword(current, data));
+  await db.transaction(async tx => {
+    const credential = await one<{ password_hash: string; temporary_password_expires_at: string | null }>(tx,
+      "SELECT password_hash,temporary_password_expires_at FROM credentials WHERE employee_id=? FOR UPDATE", actor.id);
+    const active = await one(tx, `SELECT id FROM employees WHERE id=? AND org_id=? AND status='Active' AND employment_status<>'Ended'
+      AND email IS NOT DISTINCT FROM ? AND login_username IS NOT DISTINCT FROM ? FOR UPDATE`, actor.id, actor.org_id, actor.email, actor.login_username ?? null);
+    const at = now();
+    if (!active || credential?.password_hash !== actor.password_hash || !credential.temporary_password_expires_at || credential.temporary_password_expires_at <= at) return fail(401, "Use a valid temporary password issued by your administrator.");
+    await run(tx, "UPDATE credentials SET password_hash=?,updated_at=?,temporary_password_expires_at=NULL WHERE employee_id=?", changed, at, actor.id);
+    await run(tx, "UPDATE employees SET activated_at=COALESCE(activated_at,?) WHERE id=?", at, actor.id);
+    await run(tx, "UPDATE sessions SET ended_at=? WHERE employee_id=? AND ended_at IS NULL", at, actor.id);
+    await run(tx, "UPDATE invitations SET consumed_at=? WHERE employee_id=? AND consumed_at IS NULL", at, actor.id);
+    await audit(tx, actor, "Temporary password replaced", "credentials", actor.id).run();
+  });
+  return json({ ok: true, signInRequired: true });
+}
+
 export async function changePassword(request: Request, db: Db, actor: Actor, data: Record<string, unknown>) {
-  const { currentPassword, newPassword, confirmPassword } = data;
+  const { currentPassword } = data;
   if (typeof currentPassword !== "string" || !currentPassword || currentPassword.length > 160) {
     return fail(400, "Enter your current password.");
   }
-  if (typeof newPassword !== "string" || newPassword.length < 12 || newPassword.length > 160) {
-    return fail(400, "Use a new password between 12 and 160 characters.");
-  }
-  if (newPassword !== confirmPassword) return fail(400, "The new passwords must match.");
-  if (newPassword === currentPassword) return fail(400, "Choose a different password.");
+  const newPassword = newStaffPassword(currentPassword, data);
 
   await throttle(db, `password-change:${actor.id}`, 6, 300_000);
   const changed = await passwordHash(newPassword);

@@ -15,7 +15,8 @@ export function communicationAccess(actor: Actor) {
   const management = canManage(actor) && communicationGovernanceEnabled();
   const actions = Object.fromEntries(Object.entries(communicationOversightActions).map(([key, action]) => {
     const rules = actor.permissions?.filter(rule => rule.action === action) ?? [];
-    const allowed = canSuper(actor) || rules.some(rule => rule.effect === "allow") &&
+    const superAccess = canSuper(actor) && (key!=="content" || process.env.WALSHKEN_WORKSPACE_ROLES_ENABLED!=="1" || actor.privateContentPolicy===true);
+    const allowed = superAccess || rules.some(rule => rule.effect === "allow") &&
       !rules.some(rule => rule.effect === "deny" && rule.scope_type === "organization");
     return [key, management && allowed];
   })) as Record<keyof typeof communicationOversightActions, boolean>;

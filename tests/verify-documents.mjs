@@ -10,6 +10,7 @@ mkdirSync(join(sandbox,"drizzle"));
 for(const name of readdirSync(join(process.cwd(),"drizzle")))if(name.endsWith(".sql"))copyFileSync(join(process.cwd(),"drizzle",name),join(sandbox,"drizzle",name));
 copyFileSync(join(process.cwd(),"supabase/migrations/20261122145905_staff_document_security.sql"),join(sandbox,"drizzle/0010_documents.sql"));
 copyFileSync(join(process.cwd(),"supabase/migrations/20261123220736_messaging_document_references.sql"),join(sandbox,"drizzle/0011_message_documents.sql"));
+copyFileSync(join(process.cwd(),"supabase/migrations/20261201111500_chat_document_uploads.sql"),join(sandbox,"drizzle/0012_chat_uploads.sql"));
 writeFileSync(join(sandbox,"drizzle/00000_test_roles.sql"),"CREATE ROLE anon; CREATE ROLE authenticated;");
 const repository=process.cwd();
 process.chdir(sandbox);
@@ -320,6 +321,36 @@ await request('messages/forward',403,staff,{conversation:dm,destination:privateG
 const chatEvents=await db.prepare("SELECT id FROM doc_events WHERE document_id=? AND action='Shared in conversation'",[chatDocument]).all();
 assert.equal(chatEvents.results.length,2);
 console.log('PASS private and group chat attachments, authorized forwarding, guest and public denial, current ACLs, token binding and audit history');
+
+process.env.WALSHKEN_CHAT_DOCUMENT_UPLOADS_ENABLED='1';
+assert.equal((await request(attachments(dm),200,admin)).mayUpload,true);
+assert.equal((await request(attachments(dm),200,staff)).mayUpload,false);
+const chatFile=file('chat-draft.png',png,{conversation:privateGroup});
+await request('messages/document-upload',403,staff,chatFile);
+await request('messages/document-upload',403,guest,chatFile);
+await request('messages/document-upload',404,coworker,file('chat-draft.png',png,{conversation:dm}));
+await request('messages/document-upload',403,admin,file('chat-draft.png',png,{conversation:external}));
+const draft=await request('messages/document-upload',201,admin,chatFile);
+assert.equal(draft.name,'chat-draft.png');
+assert.equal(draft.mime,'image/png');
+await post('detail',{id:draft.id},403,staff);
+await request('messages/send',403,admin,{conversation:dm,document:draft.id});
+const sharedDraft=await request('messages/send',201,admin,{conversation:privateGroup,document:draft.id});
+assert.equal((await request('conversation/'+privateGroup,200,staff)).rows.find(row=>row.id===sharedDraft.id).attachment_id,draft.id);
+await request('messages/send',403,admin,{conversation:privateGroup,document:draft.id});
+const viewedDraft=await post('access',{id:draft.id,purpose:'view'},200,staff);
+await post('access',{id:draft.id,purpose:'download'},403,staff);
+await post('access',{id:draft.id,purpose:'print'},403,staff);
+await request('messages/forward',403,admin,{conversation:privateGroup,destination:dm,id:sharedDraft.id});
+const draftToken='?token='+encodeURIComponent(viewedDraft.token)+'&page=1';
+await documentRequest('content',200,staff,undefined,draftToken);
+delete process.env.WALSHKEN_CHAT_DOCUMENT_UPLOADS_ENABLED;
+await documentRequest('content',200,staff,undefined,draftToken);
+await request('messages/member',200,admin,{conversation:privateGroup,employee:staffId,operation:'remove'});
+await documentRequest('content',403,staff,undefined,draftToken);
+await request('messages/delete',200,admin,{conversation:privateGroup,id:sharedDraft.id});
+await post('access',{id:draft.id,purpose:'view'},403,coworker);
+console.log('PASS chat uploads, recipient authorization only after send, immutable single publication, original denial, live membership and message revocation');
 
 // Put the independent format checks in a fresh rate-limit window.
 offset+=60_001;

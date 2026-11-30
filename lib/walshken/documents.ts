@@ -176,6 +176,7 @@ export async function uploadManagedDocument(db:Db,actor:Actor,request:Request){
  const data=await request.formData(),file=data.get("file");if(!(file instanceof File)||file.size>documentLimits.bytes)return fail(400,"Choose a supported file up to 3 MB.");
  const documentId=str(data.get("id"),"document",80,false),folderId=str(data.get("folder"),"folder",80,false);
  const context=await documentContext(db,actor,documentId||undefined,folderId||undefined);await requireDocumentPermission(db,actor,context,documentId?"edit":"upload");
+ if(context.document?.chat_only)return fail(409,"Chat attachments keep their original version. Upload a different file in the conversation.");
  const bytes=Buffer.from(await file.arrayBuffer());
  await scanStaffUpload(db,bytes,actor,file.name);
  const inspected=await inspectDocument(file.name,bytes),target=documentId||id(),versionId=id(),key=`walshken/${actor.org_id}/documents/${target}/${versionId}`;
@@ -186,6 +187,7 @@ export async function uploadManagedDocument(db:Db,actor:Actor,request:Request){
   await db.transaction(async tx=>{
    await documentLock(tx,actor,target);
    const fresh=await documentContext(tx,actor,documentId||undefined,folderId||undefined);await requireDocumentPermission(tx,actor,fresh,documentId?"edit":"upload");
+   if(fresh.document?.chat_only)return fail(409,"Chat attachments keep their original version. Upload a different file in the conversation.");
    if(documentId&&str(data.get("expectedVersion"),"expected version",80)!==fresh.document!.current_version)return fail(409,"A newer version was saved. Reload before replacing the file.");
    const currentTime=now();
    if(!documentId){
@@ -251,7 +253,7 @@ export async function documentContent(db:Db,actor:Actor,request:Request){
   await recheck();await documentEvent(db,actor,"Downloaded",token.document,"Original file delivered",null,version.id);
   return new Response(new Uint8Array(bytes),{headers:{...headers,"Content-Type":"application/octet-stream","Content-Disposition":`attachment; filename*=UTF-8''${encodeURIComponent(version.filename).replace(/'/g,"%27")}`,"Content-Security-Policy":"sandbox; default-src 'none'"}});
  }
- const page=integer(params.get("page")??"1","page",1,version.page_count),watermark=context.document!.watermark?`${actor.name} · ${actor.employee_no} · ${actor.email} · ${now().slice(0,16)} UTC`:"";
+ const page=integer(params.get("page")??"1","page",1,version.page_count),watermark=context.document!.watermark?[actor.name,actor.employee_no,actor.email,`${now().slice(0,16)} UTC`].filter(Boolean).join(" · "):"";
  const image=await renderDocumentPage(version.filename,bytes,page,watermark);await recheck();
  await documentEvent(db,actor,token.purpose==="print"?"Print page opened":"Preview page opened",token.document,`Page ${page}`,null,version.id);
  return new Response(new Uint8Array(image),{headers:{...headers,"Content-Type":"image/jpeg","Content-Disposition":"inline","Content-Security-Policy":"default-src 'none'; sandbox"}});

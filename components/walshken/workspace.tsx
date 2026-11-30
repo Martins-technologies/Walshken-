@@ -7,9 +7,12 @@ import { api, initials } from "./ui";
 import { WorkspaceViews, type ViewData } from "./workspace-views";
 import { AdminViews } from "./workspace-admin";
 import { WorkspaceSearch } from "./workspace-search";
+import { StaffNotificationBell } from "./staff-notifications";
+import { StaffIncomingCalls } from "./staff-incoming-calls";
+import { useStaffMessagePresence } from "./staff-message-stream";
 import "./staff-portal.css";
 
-export type Viewer = {id:string;name:string;role:Role;timeZone:string;employeeNo:string};
+export type Viewer = {id:string;name:string;role:Role;timeZone:string;employeeNo:string;customRoleName?:string;staffChatPresence?:boolean;instantCalls?:boolean};
 const links: readonly (readonly [string,string,string])[] = [...staffNav.flatMap<readonly [string,string,string]>((group)=>group.items),...adminNav];
 const notes:Record<string,string>={
   messages:"Keep conversations with your authorized teammates in one place.",
@@ -48,10 +51,12 @@ const groups = [...staffNav, {title:"Administration", items:adminNav}];
 const mobileNavigation = "(max-width: 1020px)";
 
 export function Workspace({section,allowed,actor}:{section:string;allowed:readonly string[];actor:Viewer}){
+  useStaffMessagePresence(Boolean(actor.staffChatPresence&&section!=="messages"&&allowed.includes("messages")));
   const initialKeys = section === "calendar" ? ["mode","view","anchor","from","to","department","country","employee","team","types"]
     : ["shifts","scheduling","approvals","leave"].includes(section) ? ["from","to","team","exceptions"]
       : ["payroll","salary"].includes(section) ? ["period"]
-      : section === "projects" ? ["q","status","order","page","project"] : [];
+      : section === "projects" ? ["q","status","order","page","project"]
+      : section === "directory" ? ["employee"] : [];
   const [drawer,setDrawer]=useState(false),[search,setSearch]=useState(false),[signingOut,setSigningOut]=useState(false);
   const aside=useRef<HTMLElement>(null),menuButton=useRef<HTMLButtonElement>(null),closeButton=useRef<HTMLButtonElement>(null);
   const navList=useRef<HTMLElement>(null);
@@ -123,16 +128,17 @@ export function Workspace({section,allowed,actor}:{section:string;allowed:readon
           return visible.length>0&&<div className="staff-nav-group" key={title}><div className="nav-label">{title}</div>{visible.map(([key,name,icon])=><a key={key} href={href(key)} aria-current={section===key?"page":undefined} className={section===key?"active":""}><Icon name={icon} size={17}/><span>{name}</span></a>)}</div>;
         })}
       </nav>
-      <div className="staff-account"><a href={href("profile")} className="staff-account-profile"><span className="avatar" aria-hidden="true">{initials(actor.name)}</span><span><strong>{actor.name}</strong><small>{roleNames[actor.role]}</small></span></a>
+      <div className="staff-account"><a href={href("profile")} className="staff-account-profile"><span className="avatar" aria-hidden="true">{initials(actor.name)}</span><span><strong>{actor.name}</strong><small>{actor.customRoleName??roleNames[actor.role]}</small></span></a>
         <button className="icon-button" aria-label={signingOut?"Signing out":"Sign out"} title="Sign out" type="button" disabled={signingOut} onClick={logout}><Icon name="logout" size={17}/></button></div>
     </aside>
     <div className="workspace-body" inert={drawer||undefined}>
       <header className="workspace-bar"><div className="workspace-path"><button ref={menuButton} type="button" className="icon-button staff-menu" aria-label="Open workspace menu" aria-controls="staff-navigation" aria-expanded={drawer} onClick={()=>setDrawer(true)}><Icon name="menu"/></button>
         {allowed.includes("dashboard")&&!isDashboard&&<><a href={href("dashboard")}>Workspace</a><Icon name="next" size={14}/></>}<strong>{nav?.[1]??"Overview"}</strong></div>
         <div className="workspace-utilities">
-          {allowed.length>1&&<button className="workspace-search-button" type="button" aria-label="Find a page" onClick={()=>setSearch(true)}><Icon name="search" size={17}/><span>Find a page</span><kbd aria-hidden="true">⌘ / Ctrl K</kbd></button>}
+          {allowed.length>1&&<button className="workspace-search-button" type="button" aria-label="Search workspace" onClick={()=>setSearch(true)}><Icon name="search" size={17}/><span>Search workspace</span><kbd aria-hidden="true">⌘ / Ctrl K</kbd></button>}
           <a className="corporate-return" href="/">Corporate site <Icon name="external" size={14}/></a>
-          {canNotify&&<a href={href("notifications")} className="icon-button" aria-label="Notifications" title="Notifications"><Icon name="bell" size={18}/></a>}
+          {canNotify&&<StaffNotificationBell employeeId={actor.id}/>}
+          {actor.instantCalls&&allowed.includes("calls")&&<StaffIncomingCalls/>}
           {canProfile&&<a href={href("profile")} className="avatar avatar-small" aria-label="My profile" title="My profile">{initials(actor.name)}</a>}
         </div></header>
       <main className="workspace-main" id="staff-main" tabIndex={-1}>

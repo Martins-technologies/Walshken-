@@ -13,6 +13,7 @@ import { DocumentWorkspace } from "./documents";
 import {WorkforceWorkspace} from "./workforce";
 import { TaskWorkspace } from "./tasks";
 import { StaffSecurity } from "./staff-security";
+import { StaffDesktopNotificationSettings, staffNotificationLink, staffNotificationRead } from "./staff-notifications";
 
 import { useCallback, useEffect, useState } from "react";
 import { countryName, roleNames, taskStatuses, type Role } from "@/lib/walshken/catalog";
@@ -21,11 +22,13 @@ import type { SiteCatalog } from "@/lib/walshken/public-catalog";
 import type { Viewer } from "./workspace";
 import { ActionForm, api, dateText, Disclosure, Empty, hours, initials, money, options, Panel, Quick, Status, Table, value, type Field, type RecordRow } from "./ui";
 
-export type ViewData = {clientBilling?:boolean;
+export type ViewData = {clientBilling?:boolean;staffIdentity?:boolean;
+  roleWorkspace?:import("./workspace-role-manager").WorkspaceRoleData|null;
+  directoryTarget?:boolean;
   managedProjects?:boolean;
   unreadUpdates?:number; managedWorktime?:boolean;
   management?:{people?:RecordRow|null;attendance?:RecordRow|null;work?:RecordRow|null;security?:RecordRow|null}|null;
-  notificationEmail?:{enabled:boolean;revision:number;providerConfigured:boolean;deliveries:RecordRow[]}|null;
+  notificationEmail?:{enabled:boolean;revision:number;providerConfigured:boolean;canReceiveEmail:boolean;deliveries:RecordRow[]}|null;
   privacy?:boolean;events?:RecordRow[];categories?:readonly string[];actorId?:string;canManage?:boolean;canExport?:boolean;canDispose?:boolean;
   retention?:import("./retention-management").RetentionData|null;
   scanRequired?:boolean;
@@ -121,7 +124,7 @@ function Overview({actor,allowed,data,refresh}:{actor:Viewer;allowed:readonly st
         </Panel>}
       </div>
       {can("notifications")&&<Panel title="Recent updates" action={<a className="text-link" href="/staff/notifications">All updates <Icon name="right" size={15}/></a>}>
-        {alerts.length?<ul className="overview-activity">{alerts.slice(0,6).map(row=><li key={value(row,"id")}><a href={value(row,"href")||"/staff/notifications"}>
+        {alerts.length?<ul className="overview-activity">{alerts.slice(0,6).map(row=><li key={value(row,"id")}><a href={staffNotificationLink(value(row,"href"))}>
           <span className="icon-tile"><Icon name="bell" size={16}/></span>
           <span><strong>{row.title}{!row.read_at&&<span className="overview-unread"><span className="sr-only">Unread</span></span>}</strong><small>{row.body}</small><small>{dateText(row.created_at,true,actor.timeZone)}</small></span>
         </a></li>)}</ul>:<Empty title="You’re all caught up" body="New assignments, invitations and decisions will appear here." icon="bell"/>}
@@ -297,17 +300,26 @@ export function WorkspaceViews({section,actor,allowed,data,refresh,setQuery}:{se
   if(section==="projects")return <Panel title="Projects">{manages(actor)&&<Disclosure title="Create project"><ActionForm path="projects/add" fields={[field("name","Project name"),field("description","Description","textarea",false)]} submit="Create project" refresh={refresh}/></Disclosure>}
     <Table rows={rows} columns={[column("name","Project"),column("description","Description"),column("tasks","Tasks"),statusColumn]} empty="No projects assigned"/></Panel>;
   if(section==="calls")return <Calls actor={actor} data={data} refresh={refresh}/>;
-  if(section==="directory")return <Panel title="People in your workspace">
+  if(section==="directory")return <Panel title="People in your workspace" action={data.directoryTarget&&<a className="btn btn-outline btn-small" href="/staff/directory">Show all teammates</a>}>
     {rows.length?<div className="people-grid">{rows.map((row)=><div className="person-card" key={value(row,"id")}><span className="avatar">{initials(value(row,"name"))}</span><div><strong>{row.name}</strong><small>{row.title||row.department||"Walshken staff"}</small></div></div>)}</div>:<Empty icon="users" title="No teammates in your scope"/>}
   </Panel>;
-  if(section==="notifications")return <>{data.notificationEmail&&<Panel title="Email notifications" note="Email is off by default. Enable it to receive a generic sign-in link for new updates at your work email. Sensitive details remain inside the workspace.">
-    <ActionForm key={data.notificationEmail.revision} path="notifications/preferences" fields={[{name:"enabled",label:"Email me about new workspace updates",type:"checkbox",value:data.notificationEmail.enabled?1:0}]} extra={{revision:data.notificationEmail.revision}} submit="Save email preference" refresh={refresh} reset={false}/>
-    {!data.notificationEmail.providerConfigured&&<p className="form-note">Email delivery is awaiting the administrator’s verified sender configuration. Your in-app notifications remain available.</p>}
-    {data.notificationEmail.deliveries.length>0&&<Disclosure title="Recent email activity"><Table rows={data.notificationEmail.deliveries} columns={[dateColumn("created_at","Created"),statusColumn,column("attempts","Attempts")]} empty="No email activity"/><p className="form-note">Sent means accepted by the email provider. It does not confirm inbox delivery. Failed updates remain available in your in-app notifications.</p></Disclosure>}
-  </Panel>}<Panel title="Recent notifications" action={rows.some((row)=>!row.read_at)&&<Quick path="notifications/read" refresh={refresh}>Mark all as read</Quick>}>
-    {rows.length?<div className="notification-list">{rows.map((row)=><a href={value(row,"href")} key={value(row,"id")}><span className="icon-tile"><Icon name="bell" size={16}/></span>
-      <div><strong>{row.title}</strong><small>{row.body} · {dateText(row.created_at,true,actor.timeZone)}</small></div>{!row.read_at&&<Status>New</Status>}</a>)}</div>:<Empty icon="bell" title="You’re all caught up"/>}
-  </Panel></>;
+  if(section==="notifications")return <>
+    <Panel title="Recent notifications" action={rows.some((row)=>!row.read_at)&&<Quick path="notifications/read" refresh={refresh} onDone={staffNotificationRead}>Mark all as read</Quick>}>
+      {rows.length?<div className="staff-inbox-list">{rows.map((row)=><div className="staff-inbox-row" key={value(row,"id")}>
+        <a href={staffNotificationLink(value(row,"href"))}><span className="icon-tile"><Icon name="bell" size={16}/></span>
+          <span><strong>{row.title}</strong><small>{row.body} · {dateText(row.created_at,true,actor.timeZone)}</small></span>
+        </a>
+        {!row.read_at&&<div className="staff-inbox-actions"><Status>New</Status><Quick path="notifications/read" data={{id:row.id}} refresh={refresh} onDone={staffNotificationRead}>Mark as read</Quick></div>}
+      </div>)}</div>:<Empty icon="bell" title="You’re all caught up"/>}
+    </Panel>
+    <StaffDesktopNotificationSettings employeeId={actor.id}/>
+    {data.notificationEmail&&<Panel title="Email notifications" note="New updates can send a sign-in link to your work email. Sensitive details remain inside the workspace.">
+      {(data.notificationEmail.canReceiveEmail || data.notificationEmail.enabled)&&<ActionForm key={data.notificationEmail.revision} path="notifications/preferences" fields={[{name:"enabled",label:"Email me about new workspace updates",type:"checkbox",value:data.notificationEmail.enabled?1:0}]} extra={{revision:data.notificationEmail.revision}} submit="Save email preference" refresh={refresh} reset={false}/>}
+      {!data.notificationEmail.canReceiveEmail&&<p className="form-note">A work email address is required for email alerts.</p>}
+      {!data.notificationEmail.providerConfigured&&<p className="form-note">Email delivery is awaiting the administrator’s verified sender configuration. Your in-app notifications remain available.</p>}
+      {data.notificationEmail.deliveries.length>0&&<Disclosure title="Recent email activity"><Table rows={data.notificationEmail.deliveries.map((row)=>({...row,status:row.status==="Sent"?"Accepted":row.status}))} columns={[dateColumn("created_at","Created"),statusColumn,column("attempts","Attempts")]} empty="No email activity"/><p className="form-note">Accepted means the provider received the request. Delivered is confirmed by the email service.</p></Disclosure>}
+    </Panel>}
+  </>;
   if(section==="salary")return <Panel title="Approved payroll records" note="Your approved payroll records are private to your account and authorized payroll staff.">
     <Table rows={rows} columns={[dateColumn("starts_on","Period start"),dateColumn("ends_on","Period end"),durationColumn("payable_seconds","Payable hours"),
       {key:"gross_cents",title:"Gross",render:(row)=>money(row.gross_cents,value(row,"currency"))},statusColumn]} empty="No approved records"/>
@@ -318,7 +330,7 @@ export function WorkspaceViews({section,actor,allowed,data,refresh,setQuery}:{se
     const tenure=row.hire_date?Math.max(0,Math.floor((Date.now()-Date.parse(String(row.hire_date)))/86400_000)):null;
     const photo = value(row,"photo_version");
     const attributes=[
-      ["Work email",row.email],["Contact number",row.phone],["Employee ID",row.employee_no],["Role",roleNames[value(row,"role") as Role]],["Position",row.title],["Department",row.department],
+      ["Work email",row.email],...(row.login_username?[["Username",row.login_username]]:[]),["Contact number",row.phone],["Employee ID",row.employee_no],["Role",roleNames[value(row,"role") as Role]],["Position",row.title],["Department",row.department],
       ["Division",row.division],["Office",row.office],["Country",row.country==="ZZ"?null:countryName(value(row,"country"))],["Employment jurisdiction",row.jurisdiction],
       ["Manager",row.manager],["Employment type",row.employment_type],["Hire date",dateText(row.hire_date)],["Length of service",tenure===null?null:`${tenure} days`],
       ["Contract start",dateText(row.contract_start)],["Employment end",dateText(row.employment_end)],["Employment status",row.employment_status],["Account access",row.status],
@@ -345,7 +357,7 @@ export function WorkspaceViews({section,actor,allowed,data,refresh,setQuery}:{se
           <div><dt>Effective from</dt><dd>{dateText(data.compensation.effective_on)}</dd></div>
         </dl>:<p className="form-note">No current compensation rate is recorded.</p>}
       </Panel>}
-      <StaffSecurity enabled={Boolean(row.mfa_enabled)} required={Boolean(data.mfaRequired)}/>
+      {(!data.staffIdentity||data.mfaRequired)&&<StaffSecurity enabled={Boolean(row.mfa_enabled)} required={Boolean(data.mfaRequired)}/>}
       {data.privacyNotice&&<Panel title={String(data.privacyNotice.title)} note={`Published ${String(data.privacyNotice.created_at).slice(0,10)}`}>
         <p style={{whiteSpace:"pre-wrap"}}>{data.privacyNotice.body}</p>
         {data.privacyNotice.acknowledged_at?<p>Acknowledged on {String(data.privacyNotice.acknowledged_at).slice(0,10)}.</p>

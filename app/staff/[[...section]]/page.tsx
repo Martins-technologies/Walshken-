@@ -7,6 +7,7 @@ import { workspaceDatabase } from "@/lib/walshken/database";
 import { actorFor, cookieValue, needsStaffMfa, one } from "@/lib/walshken/server";
 import { adminNav, staffNav } from "@/lib/walshken/catalog";
 import { canOpen } from "@/lib/walshken/views";
+import { staffIdentityEnabled } from "@/lib/walshken/staff-identity-policy";
 
 export const dynamic = "force-dynamic";
 export const metadata = { title: "Staff workspace", robots: { index: false, follow: false } };
@@ -39,12 +40,12 @@ export default async function Staff({ params }: { params: Promise<{ section?: st
     console.error("Walshken staff connection failed", safeCode, errorType);
     return <SignIn ready={false} initial={false}/>;
   }
-  if(!actor) return <SignIn ready initial={initial}/>;
+  if(!actor) return <SignIn ready initial={initial} usernameEnabled={staffIdentityEnabled()}/>;
   const enrollmentRequired = needsStaffMfa(actor);
   if(enrollmentRequired && section!=="profile") redirect("/staff/profile");
   if(!canOpen(actor,section)) redirect("/staff");
   const allowed = enrollmentRequired ? ["profile"] : valid.filter((item)=>canOpen(actor,item));
   return <Workspace section={section} allowed={allowed} actor={{
-    id:actor.id,name:actor.name,role:actor.role,timeZone:actor.time_zone,employeeNo:actor.employee_no,
+    id:actor.id,name:actor.name,role:actor.role,timeZone:actor.time_zone,employeeNo:actor.employee_no,customRoleName:actor.customRoleName,staffChatPresence:process.env.WALSHKEN_STAFF_CHAT_REALTIME_ENABLED==="1",instantCalls:process.env.WALSHKEN_STAFF_INSTANT_CALLS==="1",
   }}/>;
 }

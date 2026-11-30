@@ -1,3 +1,4 @@
+import { staffSectionAllowed, staffFeatureAllowed } from "./workspace-features";
 import { projectLifecycleEnabled, projectsView } from "./projects";
 import {performanceEnabled} from "./staff-performance";
 import {managementTeamsEnabled, organizationMembershipData} from "./staff-unit-memberships";
@@ -28,10 +29,13 @@ import { adminNav, staffNav } from "./catalog";
 import { messageViews, teamOptions } from "./collaboration";
 import { clientPortalEnabled } from "./client-feature";
 import { all, canManage, canPayroll, canSuper, fail, json, loadCatalog, needsStaffMfa, now, one, requireStaff, requireSuper, scope, staffMfaRequired, type Actor, type Db, type Row } from "./server";
+import { staffIdentityEnabled } from "./staff-identity-policy";
 import { localDate, timeRows } from "./work";
+import { staffDirectoryPeople } from "./staff-search-directory";
 
 const known = new Set<string>([...staffNav.flatMap((group)=>group.items.map((item)=>item[0])),...adminNav.map((item)=>item[0])]);
 export function canOpen(actor:Actor,section:string){
+  if(!staffSectionAllowed(actor,section))return false;
   if(section==="client-casework")return clientPortalEnabled()&&actor.role!=="guest";
   if(section==="privacy")return enterpriseEnabled()&&actor.role!=="guest";
   if(section==="governance") return staffReadinessEnabled() && canSuper(actor);
@@ -80,7 +84,8 @@ export async function view(db:Db,actor:Actor,section:string,params:URLSearchPara
   if(holidaysEnabled()&&["holidays","holiday-calendar"].includes(section))return holidayData(db,actor,params);
   if(payrollEnabled()&&["payroll","salary"].includes(section))return payrollData(db,actor,params);
   if(section==="profile"){
-    const mfaRequired = staffMfaRequired();
+    const mfaRequired = staffMfaRequired(actor);
+    const staffIdentity = staffIdentityEnabled();
     if(needsStaffMfa(actor)) return json({mfaRequired,enrollmentOnly:true});
     const [row,sessions,compensation]=await Promise.all([
       one(db,`SELECT e.employee_no,e.name,e.email,e.title,e.role,e.country,e.jurisdiction,e.time_zone,
@@ -96,14 +101,16 @@ export async function view(db:Db,actor:Actor,section:string,params:URLSearchPara
     ]);
     const employment=await employmentTermsOn(db,actor,localDate(now(),actor.time_zone));
     let holidayCalendar=row?.holiday_calendar;if(holidaysEnabled()&&actor.role!=='guest'&&!employment){const a=await assignmentOn(db,actor,localDate(now(),actor.time_zone),false);if(a)holidayCalendar=(await holidayRule(db,actor,a.jurisdiction,localDate(now(),actor.time_zone),a.rule_id)).config.calendar.name+' · '+a.location;}
-    return json({row:row&&{...row,...(employment?{country:employment.country,jurisdiction:employment.jurisdiction,time_zone:employment.time_zone,employment_type:employment.employment_type,expected_hours:employment.expected_hours,work_schedule:employment.schedule}:{}),holiday_calendar:holidayCalendar,mfa_enabled:actor.mfa_enabled},sessions,compensation,mfaRequired,privacyNotice:await currentNotice(db,actor)});
+    return json({row:row&&{...row,...(employment?{country:employment.country,jurisdiction:employment.jurisdiction,time_zone:employment.time_zone,employment_type:employment.employment_type,expected_hours:employment.expected_hours,work_schedule:employment.schedule}:{}),holiday_calendar:holidayCalendar,mfa_enabled:actor.mfa_enabled,login_username:actor.login_username},sessions,compensation,mfaRequired,staffIdentity,privacyNotice:await currentNotice(db,actor)});
   }
   if(section==="dashboard"&&collaborationRelease()){
     const [conversations,events,alerts,unread,taskData,active]=await Promise.all([
-      messageViews(db,actor).then(response=>response.json()),meetings(db,actor),notifications(db,actor),
-      one<{count:number}>(db,"SELECT count(*)::int AS count FROM notifications WHERE employee_id=? AND read_at IS NULL",actor.id),
-      tasksEnabled()&&actor.role!=="guest"?taskDashboard(db,actor).then(r=>r.json()):null,
-      workforceEnabled()&&actor.role!=="guest"?one(db,`SELECT a.id,a.starts_at,
+      staffSectionAllowed(actor,"messages")?messageViews(db,actor).then(response=>response.json()):{rows:[]},
+      staffSectionAllowed(actor,"calls")?meetings(db,actor):[],
+      staffFeatureAllowed(actor,"notifications")?notifications(db,actor):[],
+      staffFeatureAllowed(actor,"notifications")?one<{count:number}>(db,"SELECT count(*)::int AS count FROM notifications WHERE employee_id=? AND read_at IS NULL",actor.id):null,
+      tasksEnabled()&&actor.role!=="guest"&&staffFeatureAllowed(actor,"tasks")?taskDashboard(db,actor).then(r=>r.json()):null,
+      workforceEnabled()&&actor.role!=="guest"&&staffFeatureAllowed(actor,"attendance")?one(db,`SELECT a.id,a.starts_at,
         (SELECT b.starts_at FROM breaks b WHERE b.attendance_id=a.id AND b.ends_at IS NULL AND b.voided_at IS NULL LIMIT 1) AS break_started
         FROM attendance a WHERE a.org_id=? AND a.employee_id=? AND a.release_stage=? AND a.ends_at IS NULL LIMIT 1`,actor.org_id,actor.id,workDataset()):null,
     ]);
@@ -112,12 +119,12 @@ export async function view(db:Db,actor:Actor,section:string,params:URLSearchPara
   }
   if(section==="dashboard"){
     const [tasks,shiftRows,alerts,active,unsubmitted]=await Promise.all([
-      taskRows(db,actor,true),
-      actor.role==="guest"?Promise.resolve([]):all(db,"SELECT id,title,starts_at,ends_at,location FROM shifts WHERE employee_id=? AND published=1 AND ends_at>? ORDER BY starts_at LIMIT 5",actor.id,now()),
-      notifications(db,actor),
-      one(db,`SELECT a.id,a.starts_at,(SELECT b.starts_at FROM breaks b WHERE b.attendance_id=a.id AND b.ends_at IS NULL) AS break_started
-        FROM attendance a WHERE a.employee_id=? AND a.ends_at IS NULL`,actor.id),
-      one<{count:number}>(db,"SELECT count(*)::int AS count FROM timesheets WHERE employee_id=? AND status IN ('Draft','Returned')",actor.id),
+      staffFeatureAllowed(actor,"tasks")?taskRows(db,actor,true):[],
+      actor.role==="guest"||!staffFeatureAllowed(actor,"shifts")?Promise.resolve([]):all(db,"SELECT id,title,starts_at,ends_at,location FROM shifts WHERE employee_id=? AND published=1 AND ends_at>? ORDER BY starts_at LIMIT 5",actor.id,now()),
+      staffFeatureAllowed(actor,"notifications")?notifications(db,actor):[],
+      staffFeatureAllowed(actor,"attendance")?one(db,`SELECT a.id,a.starts_at,(SELECT b.starts_at FROM breaks b WHERE b.attendance_id=a.id AND b.ends_at IS NULL) AS break_started
+        FROM attendance a WHERE a.employee_id=? AND a.ends_at IS NULL`,actor.id):null,
+      staffFeatureAllowed(actor,"attendance")?one<{count:number}>(db,"SELECT count(*)::int AS count FROM timesheets WHERE employee_id=? AND status IN ('Draft','Returned')",actor.id):null,
     ]);
     return json({tasks,shifts:shiftRows,alerts,active,drafts:unsubmitted?.count??0});
   }
@@ -144,7 +151,10 @@ export async function view(db:Db,actor:Actor,section:string,params:URLSearchPara
     ]);
     return json({tasks,shifts,meetings:events,leave,holidays});
   }
-  if(section==="directory") return json({rows:await teamOptions(db,actor)});
+  if(section==="directory") {
+    const employee = (params.get("employee") ?? "").slice(0,80);
+    return json({rows:await staffDirectoryPeople(db,actor,"",employee?1:200,employee),directoryTarget:Boolean(employee)});
+  }
   if(section==="notifications") return json({rows:await notifications(db,actor),notificationEmail:await notificationEmailData(db,actor)});
   if(section==="messages") return messageViews(db,actor);
   if(section==="calls") return meetingViews(db,actor);
@@ -176,14 +186,16 @@ export async function view(db:Db,actor:Actor,section:string,params:URLSearchPara
     const query=(params.get("q")??"").trim().slice(0,100);
     const requestedPage=Number(params.get("page")??"1");
     const pageSize=30;
+    const staffIdentity=staffIdentityEnabled();
+    const showUsername=staffIdentity && canSuper(actor);
     const filter=`e.org_id=? AND ${scoped.sql}
-      AND (?='' OR strpos(lower(e.name),lower(?))>0 OR strpos(lower(e.email),lower(?))>0 OR strpos(lower(e.employee_no),lower(?))>0)`;
-    const args=[actor.org_id,...scoped.args,query,query,query,query];
+      AND (?='' OR strpos(lower(e.name),lower(?))>0 OR strpos(lower(e.email),lower(?))>0 OR strpos(lower(e.employee_no),lower(?))>0${showUsername ? " OR strpos(e.login_username,lower(?))>0" : ""})`;
+    const args=[actor.org_id,...scoped.args,query,query,query,query,...(showUsername ? [query] : [])];
     const total=(await one<{count:number}>(db,`SELECT count(*)::int AS count FROM employees e WHERE ${filter}`,...args))?.count??0;
     const pages=Math.max(1,Math.ceil(total/pageSize));
     const page=Number.isSafeInteger(requestedPage)?Math.min(pages,Math.max(1,requestedPage)):1;
     const [rows,units,staff]=await Promise.all([
-      all(db,`SELECT e.id,e.name,e.employee_no,e.role,e.status,e.title,e.email,e.hire_date,e.activated_at,e.last_login_at,
+      all(db,`SELECT e.id,e.name,e.employee_no,e.role,e.status,e.title,e.email,e.hire_date,e.activated_at,e.last_login_at${showUsername ? ",e.login_username" : ""},
         e.created_at,e.first_login_at,e.contract_start,e.employment_end,e.phone,e.employment_type,e.country,e.jurisdiction,
         e.time_zone,e.expected_hours,e.break_policy,e.leave_days,e.holiday_days,e.work_schedule,e.holiday_calendar,e.employment_status,e.manager_id,e.department_id,e.division_id,e.office_id,
         u.name AS department FROM employees e LEFT JOIN units u ON u.id=e.department_id
@@ -195,7 +207,7 @@ export async function view(db:Db,actor:Actor,section:string,params:URLSearchPara
       const sensitive=actionScope(actor,'people.sensitive'),permitted=await all<{id:string}>(db,`SELECT e.id FROM employees e WHERE e.org_id=? AND (${sensitive.sql})`,actor.org_id,...sensitive.args),ids=new Set(permitted.map(r=>r.id));
       for(const row of rows)if(!ids.has(String(row.id)))for(const key of ['phone','hire_date','contract_start','employment_end','expected_hours','break_policy','leave_days','holiday_days','work_schedule','holiday_calendar'])delete row[key];
     }
-    return json({rows,units,staff,personnelControls:staffReadinessEnabled() && !canSuper(actor),readiness:staffReadinessEnabled(),registry:{query,page,pages,total}});
+    return json({rows,units,staff,staffIdentity,personnelControls:staffReadinessEnabled() && !canSuper(actor),readiness:staffReadinessEnabled(),registry:{query,page,pages,total}});
   }
   if(section==="departments") return json({readiness:staffReadinessEnabled(),rows:await all(db,"SELECT id,kind,name,country,region,time_zone FROM units WHERE org_id=? ORDER BY kind,name",actor.org_id),
     ...(managementTeamsEnabled()?await organizationMembershipData(db,actor):{})});

@@ -4,6 +4,7 @@ import {verifyClientMfa} from "./client-mfa";
 import {clientPortalEnabled} from "./client-feature";
 import {clientEmailOrigin,requireClientEmailSender,sendClientEmail,type ClientEmailSender} from "./client-email";
 import {recordClientProfileChange} from "./client-profile";
+import {renderWalshkenEmail} from "./resend";
 import {
   clientActor,clientAddress,clientPrivateDigest,clientSecurityEvent,clientSessionResponse,customerToken,endClientSessions,
   issueClientSession,rawClientSession,validClientId,type Customer,
@@ -52,7 +53,8 @@ async function deliverChallenge(db:Db,settings:ClientEmailSender,row:Challenge,c
     ? `Enter ${code} in the Walshken window where you made the request. It expires in 10 minutes. If you did not start this request, ignore this message.`
     : row.purpose==="Registration"?"This address already has a Walshken client account. Use Sign in, or Reset password if you need access."
       :"If you use another email address for your client account, request a reset with that address. Contact Walshken if you need support.";
-  const sent = await sendClientEmail(settings,row.target_email,{subject:title,text:origin?`${text}\n\n${origin}/customer/sign-in`:text},`walshken-client-auth/${row.id}/${row.generation}`);
+  const message=renderWalshkenEmail(title,[text],origin?{label:"Open Walshken",url:new URL("/customer/sign-in",origin).href}:undefined);
+  const sent = await sendClientEmail(settings,row.target_email,message,`walshken-client-auth/${row.id}/${row.generation}`);
   await run(db,`UPDATE client_auth_challenges SET delivery=?,provider_receipt=? WHERE id=? AND generation=? AND consumed_at IS NULL`,
     !sent.receipt?"Failed":eligible?"Accepted":"Suppressed",sent.receipt,row.id,row.generation);
   if (!sent.receipt) return fail(503,"Walshken’s email provider could not accept the message. Try again shortly or contact support.");

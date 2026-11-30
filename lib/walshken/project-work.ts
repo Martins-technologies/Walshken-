@@ -1,5 +1,5 @@
 import { all, audit, fail, id, now, one, run, str, type Actor, type Db } from "./server";
-import { accessibleProject, projectLifecycleEnabled, requireProjectPlanEmployee } from "./project-authority";
+import { accessibleProject, projectLifecycleEnabled, requireProjectPlanEmployee, syncProjectConversationMembers } from "./project-authority";
 import { taskDataset } from "./tasks";
 
 export const projectPriorities = ["Low", "Normal", "High", "Urgent"] as const;
@@ -66,6 +66,7 @@ export async function assignProjectStaff(db: Db, actor: Actor, project: Accessib
     WHERE org_id=? AND id=? AND unassigned_at IS NULL`,current,actor.id,actor.org_id,row.id);
   for (const employee of added) await run(db, `INSERT INTO project_assignments(id,org_id,project_id,employee_id,assigned_by,assigned_at)
     VALUES(?,?,?,?,?,?)`,id(),actor.org_id,project.id,employee,actor.id,current);
+  await syncProjectConversationMembers(db, actor.org_id, project.id);
   await projectNotifications(db,actor.org_id,added.filter(employee=>employee!==actor.id),"Project assigned",project.name,project.id);
   await projectNotifications(db,actor.org_id,removed.map(row=>row.employee_id).filter(employee=>employee!==actor.id),
     "Project assignment ended","Your assignment to "+project.name+" ended.",project.id);

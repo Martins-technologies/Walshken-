@@ -702,3 +702,30 @@
     grid-template-columns: minmax(0, 1fr);
   }
 }
+.staff-incoming-call {
+  position: fixed;
+  z-index: 35;
+  right: max(16px, env(safe-area-inset-right));
+  bottom: max(16px, env(safe-area-inset-bottom));
+  width: min(350px, calc(100vw - 32px));
+  padding: 14px;
+  display: grid;
+  gap: 12px;
+  background: #fff;
+  border: 1px solid var(--line, #dae3f2);
+  border-radius: 14px;
+  box-shadow: 0 12px 32px #172b4b24;
+}
+
+.staff-incoming-call-content { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.staff-incoming-call-content > div { display: grid; gap: 3px; min-width: 0; overflow-wrap: anywhere; }
+.staff-incoming-call-content small, .staff-incoming-call-content > div > span { color: var(--muted, #4e6280); }
+.staff-incoming-call > .row-actions { justify-content: flex-end; }
+.staff-incoming-call .btn { min-height: 44px; }
+.call-connection { display: flex; align-items: center; justify-content: flex-end; gap: 7px; padding: 8px 12px; color: #f0f5ff; background: #122342; font-size: .8125rem; }
+.call-connection i { height: 8px; width: 8px; border-radius: 50%; background: #f5b95a; }
+.call-connection[data-state="connected"] i { background: #62d39d; }
+.calls-workspace .call-media-controls { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 6px; padding: 8px; }
+.calls-workspace .call-media-controls .lk-control-bar { display: flex; flex-wrap: wrap; width: auto; padding: 0; border: 0; }
+.calls-workspace .call-media-controls > .lk-button { min-height: 44px; display: inline-flex; align-items: center; gap: 7px; }
+.calls-workspace .call-media-controls .call-leave-button { color: #fff; background: #a12839; }

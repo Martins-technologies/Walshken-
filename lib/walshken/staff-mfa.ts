@@ -3,6 +3,7 @@ import { passwordMatches } from "./passwords";
 import { audit, decryptSettings, digest, encryptSettings, expiredSession, fail, json, now, one, run, staffMfaRequired, throttle, type Actor, type Db } from "./server";
 
 import { authenticatorSetupKey as base32, matchingAuthenticatorStep as matchingStep } from "./totp";
+import { staffIdentityEnabled } from "./staff-identity-policy";
 
 const keyLabel = (employee: string) => `staff-mfa:${employee}`;
 
@@ -11,21 +12,23 @@ export async function verifyStaffMfa(db: Db, employee: string, code: unknown, re
     "SELECT secret,last_step FROM staff_mfa WHERE employee_id=? AND confirmed_at IS NOT NULL FOR UPDATE", employee);
   if (!factor) {
     if (required) fail(409, "Your authenticator has not been set up.");
-    return;
+    return false;
   }
   const input = typeof code === "string" ? code.trim() : "";
   if (!input) fail(401, "Enter your authenticator or recovery code.");
   if (/^[a-f0-9]{24}$/i.test(input)) {
     const result = await run(db, "DELETE FROM staff_recovery_codes WHERE employee_id=? AND code_hash=?", employee, await digest(input.toLowerCase()));
-    if (result.count === 1) return;
+    if (result.count === 1) return true;
   }
   const { secret } = await decryptSettings(keyLabel(employee), factor.secret);
   const step = matchingStep(Buffer.from(secret, "base64"), input);
   if (step === undefined || step <= factor.last_step) fail(401, "Use a fresh authenticator or recovery code.");
   await run(db, "UPDATE staff_mfa SET last_step=? WHERE employee_id=?", step, employee);
+  return true;
 }
 
 export async function staffMfaAction(request: Request, db: Db, actor: Actor, action: string, data: Record<string, unknown>) {
+  if (staffIdentityEnabled() && !staffMfaRequired(actor)) return fail(403, "Authenticator setup is available for Admin and Super Admin accounts.");
   await throttle(db, `staff-mfa:${actor.id}`, 8, 300_000);
   const password = typeof data.password === "string" ? data.password : "";
   if (!password || password.length > 160) fail(400, "Enter your current password.");
@@ -43,7 +46,7 @@ export async function staffMfaAction(request: Request, db: Db, actor: Actor, act
       await run(tx, `INSERT INTO staff_mfa (employee_id,secret,pending_secret,setup_expires_at) VALUES (?,?,?,?)
         ON CONFLICT(employee_id) DO UPDATE SET pending_secret=excluded.pending_secret,setup_expires_at=excluded.setup_expires_at`,
         actor.id,secret,secret,expires);
-      return json({ setupKey: base32(raw), account: actor.email });
+      return json({ setupKey: base32(raw), account: actor.email ?? actor.login_username ?? actor.employee_no });
     }
 
     if (action === "confirm") {
@@ -65,7 +68,7 @@ export async function staffMfaAction(request: Request, db: Db, actor: Actor, act
     }
 
     if (action === "disable") {
-      if (staffMfaRequired()) return fail(409, "Your workspace requires an authenticator.");
+      if (staffMfaRequired(actor)) return fail(409, "Your workspace requires an authenticator.");
       await verifyStaffMfa(tx, actor.id, data.code, true);
       await run(tx, "DELETE FROM staff_mfa WHERE employee_id=?", actor.id);
       await run(tx, "UPDATE sessions SET ended_at=? WHERE employee_id=? AND ended_at IS NULL", now(), actor.id);

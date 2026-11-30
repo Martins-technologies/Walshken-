@@ -1,3 +1,4 @@
+import { isCustomStaffRole, workspaceRoleAction, workspaceRoleData, workspaceRolesEnabled } from "./custom-staff-roles";
 import {retentionData,retentionAction} from "./retention";
 import {scanHistory} from "./upload-quarantine";
 import {employmentEngineEnabled} from "./employment-catalog";
@@ -5,6 +6,7 @@ import {employmentAction,employmentData} from "./employment-admin";
 import { randomBytes } from "node:crypto";
 import { passwordHash, passwordMatches } from "./passwords";
 import { verifyStaffMfa } from "./staff-mfa";
+import { staffIdentityEnabled } from "./staff-identity-policy";
 import { roles } from "./catalog";
 import { canManage, canSuper, requireSuper, requireStaff, scope, all, one, run, audit, now, id, str, pick, json, fail, digest, throttle, type Actor, type Db } from "./server";
 import { permissionScope, staffActions, staffReadinessEnabled, type StaffAction } from "./staff-permissions";
@@ -26,7 +28,7 @@ export async function currentNotice(db: Db, actor: Actor) {
 }
 
 export async function governanceAction(db: Db, actor: Actor, action: string, data: Record<string,unknown>) {
-  if (!staffReadinessEnabled()) return fail(404,"Staff governance is unavailable.");
+  if (!staffReadinessEnabled() && !(staffIdentityEnabled() && ["appoint-super","recover-mfa"].includes(action))) return fail(404,"Staff governance is unavailable.");
   requireStaff(actor);
   await throttle(db,`governance:${actor.id}`,30,60_000);
   if (action === "notice-acknowledge") {
@@ -38,6 +40,7 @@ export async function governanceAction(db: Db, actor: Actor, action: string, dat
   if(action==="employment-policy-save")return employmentAction(db,actor,action,data);
   if(["jurisdiction-verify","jurisdiction-withdraw"].includes(action))return jurisdictionAction(db,actor,action,data);
   requireSuper(actor);
+  if(action.startsWith('role-')||action==='feature-policy')return workspaceRoleAction(db,actor,action,data);
   if(action.startsWith('retention-')||action.startsWith('hold-'))return retentionAction(db,actor,action,data);
   if(action.startsWith("employment-"))return employmentAction(db,actor,action,data);
   if (["jurisdiction-save","jurisdiction-verify","jurisdiction-withdraw"].includes(action)) return jurisdictionAction(db,actor,action,data);
@@ -65,7 +68,12 @@ export async function governanceAction(db: Db, actor: Actor, action: string, dat
     const target = scopeType === "organization" ? actor.org_id : str(data.scopeId,"target ID",80);
     const capability = pick(data.capability,Object.keys(staffActions) as StaffAction[],"action");
     const effect = pick(data.effect,["allow","deny"] as const,"effect");
-    if (principalType === "role") pick(principal,roles.filter(role=>!["super_admin","guest"].includes(role)),"internal role");
+    const organizationContentPolicy = workspaceRolesEnabled() && principalType==="role" && principal==="super_admin" && capability==="communication.content" && scopeType==="organization";
+    const reviewedPurpose = organizationContentPolicy ? str(data.purpose,"documented access purpose",400) : "";
+    if(organizationContentPolicy && reviewedPurpose.length<12)return fail(400,"Record a documented organizational purpose.");
+    if (principalType === "role") {
+      if (!organizationContentPolicy && !await isCustomStaffRole(db,actor.org_id,principal)) pick(principal,roles.filter(role=>!["super_admin","guest"].includes(role)),"internal role");
+    }
     else if (!await one(db,"SELECT id FROM employees WHERE org_id=? AND id=? AND role NOT IN ('super_admin','guest')",actor.org_id,principal)) return fail(404,"Employee unavailable.");
     if(scopeType==='country')pick(target,['CA','IN','PK'],'employment country');
     if(scopeType==='office'&&!await one(db,"SELECT id FROM units WHERE org_id=? AND id=? AND kind='Office'",actor.org_id,target))return fail(404,'Office unavailable.');
@@ -78,7 +86,7 @@ export async function governanceAction(db: Db, actor: Actor, action: string, dat
         ON CONFLICT(org_id,principal_type,principal_id,scope_type,scope_id,action)
         DO UPDATE SET effect=excluded.effect,created_by=excluded.created_by,created_at=excluded.created_at RETURNING id`,
         id(),actor.org_id,principalType,principal,scopeType,target,capability,effect,actor.id,now());
-      await audit(tx,actor,`Scoped action permission saved: ${effect} ${capability}`,"staff permission",saved?.id).run();
+      await audit(tx,actor,`Scoped action permission saved: ${effect} ${capability}${reviewedPurpose?` · ${reviewedPurpose}`:""}`,"staff permission",saved?.id).run();
     });
     return json({ok:true,message:"Scoped permission saved."});
   }
@@ -105,6 +113,7 @@ export async function governanceAction(db: Db, actor: Actor, action: string, dat
     const current = await one<{password_hash:string}>(tx,"SELECT password_hash FROM credentials WHERE employee_id=? FOR UPDATE",actor.id);
     if (!await passwordMatches(str(data.password,"current password",160),current?.password_hash)) return fail(401,"Current password is incorrect.");
     await verifyStaffMfa(tx,actor.id,data.code,true);
+    if (action === "recover-mfa") await one(tx,"SELECT employee_id FROM credentials WHERE employee_id=? FOR UPDATE",target);
     const employee = await one<Actor>(tx,"SELECT * FROM employees WHERE org_id=? AND id=? AND status='Active' AND employment_status<>'Ended' AND role<>'guest' FOR UPDATE",actor.org_id,target);
     if (!employee) return fail(404,"Active employee unavailable.");
     if (action === "appoint-super") {
@@ -127,13 +136,13 @@ export async function governanceAction(db: Db, actor: Actor, action: string, dat
     await run(tx,"INSERT INTO invitations(id,employee_id,code_hash,expires_at) VALUES(?,?,?,?)",id(),target,await digest(code),new Date(Date.now()+30*60_000).toISOString());
     const evidenceHash = await digest(reference);
     await audit(tx,actor,`MFA recovery authorized · identity reference SHA-256 ${evidenceHash}`,"employee",target).run();
-    return json({ok:true,code,message:"Recovery code created. It expires in 30 minutes. The employee will enroll a fresh authenticator."});
+    return json({ok:true,code,message:`Recovery code created for ${employee.login_username ?? employee.email ?? employee.employee_no}. It expires in 30 minutes. The employee will enroll a fresh authenticator.`});
   });
 }
 
 export async function governanceData(db: Db, actor: Actor) {
   requireSuper(actor);
-  const [rules, employees, units, notice, policies, employment, scans, retention] = await Promise.all([
+  const [rules, employees, units, notice, policies, employment, scans, retention, roleWorkspace] = await Promise.all([
     all(db,`SELECT r.id,r.principal_type,r.principal_id,r.scope_type,r.scope_id,r.action,r.effect,r.created_at,
       COALESCE(p.name,r.principal_id) AS principal,COALESCE(t.name,u.name,r.scope_id) AS scope
       FROM staff_action_permissions r LEFT JOIN employees p ON r.principal_type='employee' AND p.id=r.principal_id
@@ -147,9 +156,10 @@ export async function governanceData(db: Db, actor: Actor) {
     employmentData(db,actor),
     employmentEngineEnabled()?scanHistory(db,actor):Promise.resolve([]),
     retentionData(db,actor),
+    workspaceRoleData(db,actor),
   ]);
   const acknowledgements = notice ? await all(db,`SELECT e.id,e.name,a.created_at
     FROM employees e LEFT JOIN staff_privacy_acknowledgements a ON a.employee_id=e.id AND a.notice_id=?
     WHERE e.org_id=? AND e.status='Active' AND e.role<>'guest' ORDER BY e.name`,notice.id,actor.org_id) : [];
-  return json({rows:rules,staff:employees,units,privacyNotice:notice,acknowledgements,jurisdictionPolicies:policies,employment,scans,retention,scanRequired:process.env.WALSHKEN_MALWARE_SCANNING_REQUIRED!=="0"});
+  return json({rows:rules,staff:employees,units,privacyNotice:notice,acknowledgements,jurisdictionPolicies:policies,employment,scans,retention,roleWorkspace,scanRequired:process.env.WALSHKEN_MALWARE_SCANNING_REQUIRED!=="0"});
 }

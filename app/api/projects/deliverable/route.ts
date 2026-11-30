@@ -1,3 +1,4 @@
+import { requireStaffFeature } from "@/lib/walshken/workspace-authorization";
 import { downloadProjectDeliverable, uploadProjectDeliverable } from "@/lib/walshken/project-deliverables";
 import { checkOrigin, currentActor, database, fail, handleError, needsStaffMfa } from "@/lib/walshken/server";
 
@@ -8,6 +9,8 @@ async function processDeliverable(request: Request, method: typeof uploadProject
     if(request.method==="POST")checkOrigin(request);
     const db=database(), actor=await currentActor(db,request);
     if(!actor||needsStaffMfa(actor))return fail(401,"Sign in to your staff workspace.");
+    requireStaffFeature(actor,"projects",request.method==="POST"?"upload":"download");
+    requireStaffFeature(actor,"files",request.method==="POST"?"upload":"download");
     return await method(db,actor,request);
   } catch(error){ return handleError(error); }
 }

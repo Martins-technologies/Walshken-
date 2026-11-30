@@ -177,6 +177,12 @@ async function visibleTask(db: Db, actor: Actor, target: string) {
 
 export async function workAction(db: Db, actor: Actor, area: string, action: string, data: Record<string,unknown>) {
   if (area==="notifications" && action==="read") {
+    if (data.id != null) {
+      const notification = str(data.id,"notification",80);
+      const result = await run(db,"UPDATE notifications SET read_at=COALESCE(read_at,?) WHERE id=? AND employee_id=?",now(),notification,actor.id);
+      if (!result.count) return fail(404,"Notification unavailable.");
+      return json({ok:true,message:"Notification marked as read."});
+    }
     await run(db,"UPDATE notifications SET read_at=? WHERE employee_id=? AND read_at IS NULL",now(),actor.id);
     return json({ok:true,message:"Notifications marked as read."});
   }
