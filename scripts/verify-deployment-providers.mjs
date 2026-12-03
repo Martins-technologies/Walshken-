@@ -1,4 +1,6 @@
 if (process.env.VERCEL_ENV === "preview" && process.env.WALSHKEN_CASE_FILE_ENABLED === "1") {
+  const schema = process.env.WALSHKEN_CLIENT_PREVIEW_SCHEMA;
+  if (!process.env.DATABASE_URL || !schema) throw new Error("Case file Preview is missing its database configuration.");
   try {
     const { database } = await import("../lib/walshken/server.ts");
     const scope = await database().prepare(`SELECT current_schema() AS schema_name, current_user AS login_name,
@@ -6,13 +8,15 @@ if (process.env.VERCEL_ENV === "preview" && process.env.WALSHKEN_CASE_FILE_ENABL
       to_regclass('public.client_cases') IS NULL AS no_production_cases,
       to_regclass('public.employees') IS NULL AS no_production_employees,
       NOT has_schema_privilege(current_user,current_schema(),'CREATE') AS restricted_login`, []).first();
-    const schema = process.env.WALSHKEN_CLIENT_PREVIEW_SCHEMA;
-    if (!schema || scope?.schema_name !== schema || scope.login_name !== schema + "_runtime"
+    if (scope?.schema_name !== schema || scope.login_name !== schema + "_runtime"
       || !scope.case_file_installed || !scope.no_production_cases || !scope.no_production_employees
-      || !scope.restricted_login) throw new Error();
+      || !scope.restricted_login) throw Object.assign(new Error(), { code: "CASE_FILE_SCOPE_MISMATCH" });
     console.log("PASS case file Preview database isolation and schema");
-  } catch {
-    throw new Error("Case file Preview could not verify its isolated database and migrations.");
+  } catch (error) {
+    const code = typeof error?.code === "string" && /^[A-Z0-9_]{3,40}$/.test(error.code) ? error.code : "DATABASE_CONNECTION";
+    const reason = /^Tenant or user not found/i.test(error?.message ?? "") ? "POOLER_TENANT_UNAVAILABLE"
+      : /^Client Portal Preview is missing an isolated database connection/.test(error?.message ?? "") ? "CASE_FILE_LOGIN_MISMATCH" : code;
+    throw new Error(`Case file Preview could not verify its isolated database and migrations (${reason}).`);
   }
 }
 
