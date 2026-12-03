@@ -1,6 +1,7 @@
 import type { Db } from "./database";
 
 export const clientPortalEnabled = () => process.env.WALSHKEN_CLIENT_PORTAL_ENABLED === "1";
+export const caseFileEnabled = () => clientPortalEnabled() && process.env.WALSHKEN_CASE_FILE_ENABLED === "1";
 
 export const clientNavigation = [
   ["overview", "Overview", "layout"], ["cases", "My cases", "project"], ["documents", "Documents", "file"],

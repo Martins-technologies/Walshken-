@@ -1,5 +1,6 @@
 import {assertClientCaseUnheld, canAdministerCase, clientCaseFor, notifyCaseStaff, recordCaseEvent, staffCaseFor, type ClientCase} from "./client-cases";
 import {notifyClient} from "./client-notifications";
+import {caseFileEnabled} from "./client-feature";
 import {clientProfileSnapshot} from "./client-profile";
 import type {ClientActor} from "./customer";
 import {all,audit,canSuper,country,date,decryptSettings,encryptSettings,fail,id,integer,now,one,orgId,pick,run,str,type Actor,type Db} from "./server";
@@ -53,13 +54,14 @@ async function getFamilyRecord(db:Db,row:ClientCase,target:string){
   if(!item)return fail(404,"This family member is unavailable.");
   return item;
 }
-async function familyList(db:Db,row:ClientCase){
+async function familyList(db:Db,row:ClientCase,applicant=false){
   const [rows,documents,links]=await Promise.all([
     all<FamilyRecord>(db,`SELECT id,revision,encrypted_details,updated_at FROM client_dependants
       WHERE org_id=? AND case_id=? AND customer_id=? AND archived_at IS NULL ORDER BY created_at,id LIMIT 40`,...caseArgs(row)),
     all<DocumentLink>(db,`SELECT d.id,d.category,latest.filename FROM client_documents d
       JOIN LATERAL(SELECT filename FROM client_document_versions WHERE document_id=d.id ORDER BY version DESC LIMIT 1) latest ON true
-      WHERE d.org_id=? AND d.case_id=? AND d.customer_id=? AND d.deleted_at IS NULL ORDER BY d.created_at DESC,d.id LIMIT 250`,...caseArgs(row)),
+      WHERE d.org_id=? AND d.case_id=? AND d.customer_id=? AND d.deleted_at IS NULL
+        ${applicant&&caseFileEnabled()?"AND d.applicant_visible":""} ORDER BY d.created_at DESC,d.id LIMIT 250`,...caseArgs(row)),
     all<{dependant_id:string;document_id:string}>(db,`SELECT dependant_id,document_id FROM client_dependant_documents
       WHERE org_id=? AND case_id=? AND customer_id=? AND unlinked_at IS NULL ORDER BY linked_at`,...caseArgs(row)),
   ]);
@@ -79,8 +81,11 @@ export async function exportClientJourney(db:Db,customerId:string,caseId:string)
       WHERE org_id=? AND case_id=? AND customer_id=? AND decision='Published' ORDER BY decided_at,id LIMIT 501`,...caseArgs(row)),
     all(db,`SELECT id,title,details,due_on::text AS due_on,action_kind,status,completed_at,updated_at FROM client_action_tasks
       WHERE org_id=? AND case_id=? AND customer_id=? ORDER BY created_at,id LIMIT 501`,...caseArgs(row)),
-    all(db,`SELECT dependant_id,document_id,linked_at,unlinked_at FROM client_dependant_documents
-      WHERE org_id=? AND case_id=? AND customer_id=? ORDER BY linked_at,dependant_id,document_id LIMIT 501`,...caseArgs(row)),
+    all(db,`SELECT link.dependant_id,link.document_id,link.linked_at,link.unlinked_at FROM client_dependant_documents link
+      WHERE link.org_id=? AND link.case_id=? AND link.customer_id=?
+      ${caseFileEnabled()?`AND EXISTS(SELECT 1 FROM client_documents d WHERE d.id=link.document_id AND d.org_id=link.org_id
+        AND d.case_id=link.case_id AND d.customer_id=link.customer_id AND d.applicant_visible)`:""}
+      ORDER BY link.linked_at,link.dependant_id,link.document_id LIMIT 501`,...caseArgs(row)),
   ]);
   if(rows.length>200||[milestones,actionTasks,supportingDocuments].some(records=>records.length>500)){
     return fail(409,"Ask the privacy team to prepare an expanded case journey export.");
@@ -131,7 +136,7 @@ export async function clientJourneyView(db:Db,actor:ClientActor,caseId:string,ov
   const [actions,milestones,family]=await Promise.all([
     nextActions(db,actor,overview?"":caseId),
     row?visibleMilestones(db,row):[],
-    row&&!overview?familyList(db,row):null,
+    row&&!overview?familyList(db,row,true):null,
   ]);
   return {actions,milestones,family};
 }
@@ -281,7 +286,8 @@ async function familyAction(db:Db,viewer:Viewer,row:ClientCase,action:string,dat
     return {message:"Family member archived. Original case records were retained."};
   }
   const document=str(data.document,"supporting document",80);
-  if(!await one(db,`SELECT id FROM client_documents WHERE org_id=? AND case_id=? AND customer_id=? AND id=? AND deleted_at IS NULL`,...caseArgs(row),document)){
+  if(!await one(db,`SELECT id FROM client_documents WHERE org_id=? AND case_id=? AND customer_id=? AND id=? AND deleted_at IS NULL
+    ${viewer.kind==="client"&&caseFileEnabled()?"AND applicant_visible":""}`,...caseArgs(row),document)){
     return fail(404,"This supporting document is unavailable in this case.");
   }
   const stamp=now();

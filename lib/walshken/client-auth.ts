@@ -1,7 +1,7 @@
 import {randomInt,timingSafeEqual} from "node:crypto";
 import {passwordHash,passwordMatches} from "./passwords";
 import {verifyClientMfa} from "./client-mfa";
-import {clientPortalEnabled} from "./client-feature";
+import {caseFileEnabled,clientPortalEnabled} from "./client-feature";
 import {clientEmailOrigin,requireClientEmailSender,sendClientEmail,type ClientEmailSender} from "./client-email";
 import {recordClientProfileChange} from "./client-profile";
 import {
@@ -11,7 +11,7 @@ import {
 import {digest,email,fail,id,json,now,one,run,str,throttle,type Db} from "./server";
 
 type Purpose = "Registration"|"Verification"|"Password reset"|"Email change";
-type Account = Customer & {password_hash:string;email_verified_at:string|null;suspended_at:string|null};
+type Account = Customer & {password_hash:string;email_verified_at:string|null;suspended_at:string|null;case_intake_pending_at?:string|null};
 type Challenge = {
   id:string;purpose:Purpose;customer_id:string|null;target_email:string;pending_name:string|null;pending_password_hash:string|null;
   account_password_digest:string|null;code_digest:string;expires_at:string;workflow_expires_at:string;resend_after:string;attempts:number;
@@ -27,6 +27,10 @@ const accountDigest = (account:Account) => clientPrivateDigest("client-credentia
 const accountLookup = (db:Db,mailbox:string) => one<Account>(db,"SELECT * FROM customers WHERE email=?",mailbox);
 const activeAccount = (db:Db,customerId:string) => one<Account>(db,"SELECT * FROM customers WHERE id=? AND suspended_at IS NULL FOR UPDATE",customerId);
 const genericSignIn = "Email or password is incorrect.";
+
+function canClaimIntake(account:Account|null):account is Account {
+  return Boolean(caseFileEnabled()&&account?.case_intake_pending_at&&!account.email_verified_at&&!account.suspended_at);
+}
 
 export function readClientPassword(value:unknown) {
   if(typeof value!=="string"||!value||value.length>160)return fail(400,"Enter a valid password.");
@@ -81,7 +85,8 @@ export async function registerClient(db:Db,request:Request,data:Record<string,un
   const mailbox=email(data.email),name=str(data.name,"full legal name",100),password=makeClientPassword(data.password,data.confirmPassword);
   await throttle(db,`client-registration-source:${await digest(clientAddress(request))}`,10,3_600_000);
   const [account,hash] = await Promise.all([accountLookup(db,mailbox),passwordHash(password)]);
-  return openChallenge(db,request,"Registration",mailbox,{eligible:!account,name:account?undefined:name,password:account?undefined:hash});
+  const claim=canClaimIntake(account)?account:null,eligible=!account||Boolean(claim);
+  return openChallenge(db,request,"Registration",mailbox,{account:claim,eligible,name:eligible?name:undefined,password:eligible?hash:undefined});
 }
 
 export async function signInClient(db:Db,request:Request,data:Record<string,unknown>) {
@@ -89,10 +94,10 @@ export async function signInClient(db:Db,request:Request,data:Record<string,unkn
   await throttle(db,`client-sign-in-source:${await digest(clientAddress(request))}`,35,300_000);
   await throttle(db,`client-sign-in-address:${await digest(mailbox)}`,6,300_000);
   const account = await accountLookup(db,mailbox);
-  if (!await passwordMatches(password,account?.password_hash)||!account||account.suspended_at) return fail(401,genericSignIn);
+  if (!await passwordMatches(password,account?.password_hash)||!account||account.suspended_at||account.case_intake_pending_at) return fail(401,genericSignIn);
   return db.transaction(async tx=>{
     const current = await activeAccount(tx,account.id);
-    if (!current || current.password_hash!==account.password_hash || current.email!==account.email) return fail(401,genericSignIn);
+    if (!current || current.password_hash!==account.password_hash || current.email!==account.email || current.case_intake_pending_at) return fail(401,genericSignIn);
     await verifyClientMfa(tx,current.id,data.mfaCode);
     const token=await issueClientSession(tx,request,current,!!current.email_verified_at);
     return clientSessionResponse(request,token,{ok:true,verified:!!current.email_verified_at});
@@ -110,7 +115,7 @@ export async function requestClientVerification(db:Db,request:Request) {
 
 export async function requestClientPasswordReset(db:Db,request:Request,data:Record<string,unknown>) {
   const mailbox=email(data.email),account=await accountLookup(db,mailbox);
-  const eligible = !!account && !account.suspended_at;
+  const eligible = !!account && !account.suspended_at && !account.case_intake_pending_at;
   return openChallenge(db,request,"Password reset",mailbox,{account:eligible?account:null,eligible});
 }
 
@@ -139,8 +144,12 @@ export async function resendClientChallenge(db:Db,request:Request,data:Record<st
       if(!session||session.id!==old.customer_id)return fail(401,"Sign in to request a new code.");
     }
     const account=old.customer_id ? await one<Account>(tx,"SELECT * FROM customers WHERE id=? AND suspended_at IS NULL",old.customer_id) : null;
-    const eligible=old.purpose==="Registration" ? !!old.pending_password_hash && !await accountLookup(tx,old.target_email)
-      : !!account && old.account_password_digest===accountDigest(account);
+    const registration=old.purpose==="Registration"?await accountLookup(tx,old.target_email):null;
+    const eligible=old.purpose==="Registration"
+      ? Boolean(old.pending_password_hash) && (old.customer_id===null
+        ? !registration
+        : canClaimIntake(registration)&&registration.id===old.customer_id&&old.account_password_digest===accountDigest(registration))
+      : !!account && !account.case_intake_pending_at && old.account_password_digest===accountDigest(account);
     const generation=old.generation+1;
     const updated=await one<Challenge>(tx,`UPDATE client_auth_challenges SET generation=?,code_digest=?,expires_at=?,resend_after=?,attempts=0,
       delivery='Pending',provider_receipt=NULL WHERE id=? RETURNING *`,
@@ -170,8 +179,16 @@ export async function finishClientChallenge(db:Db,request:Request,action:"verify
     const consume=()=>run(tx,"UPDATE client_auth_challenges SET consumed_at=?,pending_name=NULL,pending_password_hash=NULL WHERE id=?",now(),row.id);
     if(row.purpose==="Registration"){
       if(!row.pending_name||!row.pending_password_hash)return null;
-      const account=await one<Customer>(tx,`INSERT INTO customers(id,name,email,password_hash,email_verified_at)
-        VALUES (?,?,?,?,?) ON CONFLICT(email) DO NOTHING RETURNING id,name,email`,id(),row.pending_name,row.target_email,row.pending_password_hash,now());
+      let account:Customer|null;
+      if(row.customer_id){
+        const current=await activeAccount(tx,row.customer_id);
+        if(!canClaimIntake(current)||current.email!==row.target_email||row.account_password_digest!==accountDigest(current))return null;
+        account=await one<Customer>(tx,`UPDATE customers SET password_hash=?,email_verified_at=?,case_intake_pending_at=NULL
+          WHERE id=? AND case_intake_pending_at IS NOT NULL RETURNING id,name,email`,row.pending_password_hash,now(),current.id);
+      }else{
+        account=await one<Customer>(tx,`INSERT INTO customers(id,name,email,password_hash,email_verified_at)
+          VALUES (?,?,?,?,?) ON CONFLICT(email) DO NOTHING RETURNING id,name,email`,id(),row.pending_name,row.target_email,row.pending_password_hash,now());
+      }
       await consume();
       if(!account)return null;
       await clientSecurityEvent(tx,account.id,null,"Email verified",{title:"Your Walshken account is ready",body:"Your email address has been verified and your client account is active."});
@@ -179,7 +196,7 @@ export async function finishClientChallenge(db:Db,request:Request,action:"verify
     }
     if(!row.customer_id)return null;
     const account=await activeAccount(tx,row.customer_id);
-    if(!account||row.account_password_digest!==accountDigest(account))return null;
+    if(!account||account.case_intake_pending_at||row.account_password_digest!==accountDigest(account))return null;
     if(row.purpose==="Password reset"){
       if(!password||!reset||await passwordMatches(reset,account.password_hash))return fail(400,"Choose a different password.");
       await run(tx,"UPDATE customers SET password_hash=?,email_verified_at=COALESCE(email_verified_at,?) WHERE id=?",password,now(),account.id);

@@ -1,4 +1,5 @@
 import { projectLifecycleEnabled, projectScope } from "./project-authority";
+import { caseFileEnabled } from "./client-feature";
 import { all,canManage,canSuper,date,fail,id,integer,json,now,one,pick,requireStaff,run,scope,str,throttle,type Actor,type Db } from "./server";
 import { localDate } from "./work";
 import { activeTaskStatuses,taskPriorities,type TaskItem,type TaskTimeEntry } from "./task-types";
@@ -199,7 +200,7 @@ export async function taskDashboard(db:Db,actor:Actor,params=new URLSearchParams
   :await all(db,`SELECT p.id,p.name FROM projects p WHERE p.org_id=? AND p.status='Active' AND (?=1 OR p.owner_id=? OR p.department_id=? OR EXISTS(SELECT 1 FROM tasks t WHERE t.project_id=p.id AND t.employee_id=? AND t.release_stage=?)) ORDER BY p.name`,actor.org_id,canSuper(actor)?1:0,actor.id,actor.department_id,actor.id,taskDataset());
  const running=await one(db,`SELECT l.id,l.task_id,l.starts_at,t.title FROM task_time_entries l JOIN tasks t ON t.id=l.task_id WHERE l.employee_id=? AND l.org_id=? AND t.release_stage=? AND l.kind='Timer' AND l.ends_at IS NULL AND l.voided_at IS NULL`,actor.id,actor.org_id,taskDataset());
  const teamRows=team?people.map(person=>{const tasks=mapped.filter(t=>t.employee_id===person.id),planned=tasks.filter(t=>t.status!=='Cancelled');return {...person,open:tasks.filter(t=>!['Completed','Cancelled'].includes(t.status)).length,overdue:tasks.filter(t=>t.overdue).length,pending:tasks.filter(t=>t.approval_status==='Pending').length,completed:tasks.filter(t=>t.status==='Completed').length,estimatedSeconds:planned.reduce((n,t)=>n+t.estimate_minutes*60,0),actualSeconds:tasks.reduce((n,t)=>n+t.actual_seconds,0),progress:planned.length?Math.round(planned.reduce((n,t)=>n+t.progress,0)/planned.length):0};}):[];
- return json({managedTasks:true,rows:filtered.slice((page-1)*pageSize,page*pageSize),stats,team,manager:canManage(actor),staff:people,reviewers,projects,teamRows,running,serverTime:now(),today:localDate(now(),actor.time_zone),registry:{page,pages,total:filtered.length},query:{q,bucket,status,priority,employee}});
+ return json({managedTasks:true,caseFollowupsEnabled:caseFileEnabled(),rows:filtered.slice((page-1)*pageSize,page*pageSize),stats,team,manager:canManage(actor),staff:people,reviewers,projects,teamRows,running,serverTime:now(),today:localDate(now(),actor.time_zone),registry:{page,pages,total:filtered.length},query:{q,bucket,status,priority,employee}});
 }
 export async function taskDetail(db:Db,actor:Actor,target:string,commentPage=1){
  const task=await taskFor(db,actor,target);

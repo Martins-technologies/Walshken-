@@ -3,6 +3,8 @@ import { clientProfileSnapshot } from "./client-profile";
 import { exportClientJourney } from "./client-journey";
 import { clientSecurityEvent } from "./client-sessions";
 import { notifyClient } from "./client-notifications";
+import { caseFileEnabled } from "./client-feature";
+import { manualPaymentJoins, manualPaymentProjection } from "./client-manual-finance";
 import { all, audit, canSuper, fail, id, integer, json, now, one, orgId, pick, run, str, throttle, type Actor, type Db } from "./server";
 
 export const privacyRequestTypes = ["Data access", "Data export", "Document deletion", "Account closure", "Correction"] as const;
@@ -97,13 +99,15 @@ export async function clientPrivacyExport(db:Db,customerId:string,requestId:stri
     cases.push({...data,journey:await exportClientJourney(db,customerId,target.id)});
   }
   const caseFilter=[orgId,customerId,row.case_id??"",row.case_id??""];
-  const [privacy,profile,documentMetadata,calls,invoices,invoiceItems,payments,agreements,feedback,feedbackResponses]=await Promise.all([
+  const extended=caseFileEnabled();
+  const [privacy,profile,documentMetadata,calls,invoices,invoiceItems,payments,agreements,feedback,feedbackResponses,manualPayments]=await Promise.all([
     clientPrivacyView(db,customerId,row.case_id??"",1001),
     row.case_id?null:clientProfileSnapshot(db,account),
     all(db,`SELECT d.id,d.case_id,d.request_id,d.category,d.description,d.review_status,d.created_at,d.updated_at,d.deleted_at,
       v.version,v.filename,v.mime,v.byte_size,v.page_count,v.submitted_at
       FROM client_documents d LEFT JOIN client_document_versions v ON v.document_id=d.id AND v.org_id=d.org_id
-      WHERE d.org_id=? AND d.customer_id=? AND (?='' OR d.case_id=?) ORDER BY d.created_at,d.id,v.version LIMIT 1001`,...caseFilter),
+      WHERE d.org_id=? AND d.customer_id=? AND (?='' OR d.case_id=?) ${extended?"AND d.applicant_visible":""}
+      ORDER BY d.created_at,d.id,v.version LIMIT 1001`,...caseFilter),
     all(db,`SELECT id,case_id,company_name,mode,status,initiator,created_at,connected_at,ended_at FROM client_calls
       WHERE org_id=? AND customer_id=? AND (?='' OR case_id=?) ORDER BY created_at,id LIMIT 1001`,...caseFilter),
     all(db,`SELECT i.id,i.case_id,i.invoice_number,i.issuer_name,i.issuer_address,i.currency,i.issue_on,i.due_on,i.subtotal_minor,i.tax_minor,i.total_minor,i.status
@@ -129,11 +133,14 @@ export async function clientPrivacyExport(db:Db,customerId:string,requestId:stri
     all(db,`SELECT r.submission_id,r.body,r.status,r.created_at FROM client_feedback_responses r
       JOIN client_feedback_submissions f ON f.org_id=r.org_id AND f.id=r.submission_id AND f.customer_id=r.customer_id
       WHERE f.org_id=? AND f.customer_id=? AND (?='' OR f.case_id=?) ORDER BY r.created_at,r.id LIMIT 1001`,...caseFilter),
+    extended?all(db,`SELECT i.case_id,${manualPaymentProjection} ${manualPaymentJoins}
+      WHERE i.org_id=? AND i.customer_id=? AND (?='' OR i.case_id=?) ORDER BY p.created_at,p.id LIMIT 1001`,...caseFilter):[],
   ]);
-  if([documentMetadata,calls,invoices,invoiceItems,payments,agreements,feedback,feedbackResponses,privacy.consents,privacy.privacyRequests].some(items=>items.length>1000))
+  if([documentMetadata,calls,invoices,invoiceItems,payments,agreements,feedback,feedbackResponses,manualPayments,privacy.consents,privacy.privacyRequests].some(items=>items.length>1000))
     return fail(409,"Contact the privacy team for an export covering all matching records.");
   const body={
     request:row.id,scope:row.case_id?"Selected case":"Account and cases",account,profile,cases,documentMetadata,calls,invoices,invoiceItems,payments,agreements,feedback,feedbackResponses,
+    ...(extended?{manualPayments}:{}),
     consents:privacy.consents,privacyRequests:privacy.privacyRequests,
   };
   if(Buffer.byteLength(JSON.stringify(body))>3_000_000)return fail(409,"Contact the privacy team for a complete export of these records.");

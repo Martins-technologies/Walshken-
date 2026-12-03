@@ -20,6 +20,7 @@ function time(stamp: string, zone: string) {
 function entryTime(entry: CalendarEntry, zone: string) {
   if (entry.startsAt && entry.endsAt) {
     const start = time(entry.startsAt, zone), end = time(entry.endsAt, zone);
+    if (entry.startsAt === entry.endsAt) return start;
     return entry.startDate === entry.endDate ? start + " – " + end : shortDay(entry.startDate) + " " + start + " – " + shortDay(entry.endDate) + " " + end;
   }
   return entry.startDate === entry.endDate ? "All day" : shortDay(entry.startDate) + " – " + shortDay(entry.endDate);

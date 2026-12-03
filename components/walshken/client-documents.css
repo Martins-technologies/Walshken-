@@ -133,6 +133,12 @@
 .client-doc-queue .client-doc-file-error { color: #a1283b; }
 .client-doc-queue progress { display: block; width: min(230px,100%); accent-color: #2458df; margin-top: 4px; }
 .client-doc-tag { display: inline-block; border-radius: 999px; padding: 4px 8px; font-size: 11px; font-weight: 650; line-height: 1.35; background: #edf3ff; color: #214589; }
+.client-doc-staff .client-doc-tag[data-tone="approved"] { color: #285644; background: #e9f3ee; }
+.client-doc-staff .client-doc-tag[data-tone="required"],
+.client-doc-staff .client-doc-tag[data-tone="replacement"] { color: #794615; background: #fbefe5; }
+.client-doc-staff .client-doc-tag[data-tone="error"] { color: #872f3c; background: #f9eeed; }
+.client-doc-visibility { display: flex; align-items: baseline; gap: 8px; color: #314567; font-size: 13px; line-height: 1.45; }
+.client-doc-visibility input { flex: none; accent-color: #174ea6; }
 .client-doc-list .client-doc-attention { color: #8c480e; background: #fff2db; }
 .client-doc-expiry { justify-self: start; border-radius: 7px; padding: 3px 6px; }
 .client-doc-quality { margin: 0; border-radius: 8px; padding: 9px 12px 9px 25px; background: #fff6e8; color: #673c16; font-size: 12px; }

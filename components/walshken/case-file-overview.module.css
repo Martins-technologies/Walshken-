@@ -1,0 +1,30 @@
+.workspace, .summary { display: grid; gap: 1rem; min-width: 0; }
+.summary { grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); }
+.panel { min-width: 0; padding: 1.15rem 1.3rem; border: 1px solid #dbe4f2; border-radius: 12px; background: #fff; color: #192d4d; }
+.panel h3 { display: flex; gap: .55rem; align-items: center; margin: 0; font-size: 1rem; font-weight: 700; }
+.panel h3 svg { flex: none; color: #2452ba; }
+.panel p { margin: .45rem 0; line-height: 1.5; }
+.readout { font-weight: 690; font-size: 1.06rem; overflow-wrap: anywhere; }
+.panel p:not(.readout), .timeline small { color: #52637d; font-size: .875rem; }
+.money { display: grid; gap: .33rem; margin: .65rem 0; }
+.money div { display: flex; justify-content: space-between; gap: .5rem; flex-wrap: wrap; font-size: .875rem; }
+.money dt { color: #52637d; }
+.money dd { margin: 0; font-variant-numeric: tabular-nums; font-weight: 660; }
+.money div:last-child { border-top: 1px solid #dbe4f2; padding-top: .38rem; }
+.jump { display: inline-flex; gap: .35rem; align-items: center; padding: .35rem 0; border: 0; background: none; color: #1b4ab1; font: inherit; font-size: .875rem; font-weight: 650; text-decoration: none; cursor: pointer; }
+.jump:hover { text-decoration: underline; }
+.jump:focus-visible { outline: 2px solid #2452ba; outline-offset: 4px; border-radius: 3px; }
+.timelineHeader { display: flex; gap: .5rem 1rem; flex-wrap: wrap; align-items: center; justify-content: space-between; }
+.timeline { list-style: none; margin: .9rem 0 0 .32rem; padding: 0; }
+.timeline li { border-inline-start: 1px solid #dbe4f2; position: relative; padding: 0 0 1rem 1.05rem; min-width: 0; }
+.timeline li::before { content: ""; position: absolute; inset-inline-start: -.25rem; inset-block-start: .33rem; width: .42rem; height: .42rem; border-radius: 50%; background: #3861ba; box-shadow: 0 0 0 3px #e7effb; }
+.timeline li:last-child { border-inline-color: transparent; padding-bottom: .65rem; }
+.timeline header { display: flex; flex-wrap: wrap; gap: .4rem; margin-bottom: .25rem; }
+.timeline header span { border-radius: 4px; background: #edf2fa; color: #394f77; padding: .17rem .4rem; font-weight: 620; font-size: .75rem; }
+.timeline strong, .timeline p { display: block; overflow-wrap: anywhere; }
+.timeline p { white-space: pre-wrap; }
+.empty { margin-top: .6rem; }
+@media (max-width: 600px) {
+  .panel { padding: .95rem; }
+  .workspace, .summary { gap: .75rem; }
+}

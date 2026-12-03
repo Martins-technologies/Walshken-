@@ -33,8 +33,12 @@ export type ClientDocumentRow = {
   byte_size: number; scan_status: string; submitted_at: string; retain_until: string;
   hold_id: string | null; disposal_id: string | null; disposal_status: string | null;
   quality_flags:ClientDocumentQualityFlag[]; submitted_expiry_on:string|null; verified_expiry_on:string|null;
+  review_stage?:string; applicant_visible?:boolean; applicant_review_comment?:string;
+  uploaded_by_name?:string|null; reviewed_by_name?:string|null; reviewed_at?:string|null;
 };
 
-export type ClientDocumentRequest = {id:string;title:string;instructions:string;due_on:string|null;status:string;expected_category:typeof clientDocumentCategories[number]|null;needs_submission:boolean};
+export type ClientDocumentRequest = {id:string;title:string;instructions:string;due_on:string|null;status:string;checklist_status?:string;expected_category:typeof clientDocumentCategories[number]|null;needs_submission:boolean};
 export type ClientDocumentVersionRow = {id:string;version:number;filename:string;page_count:number;byte_size:number;scan_status:string;submitted_at:string;retain_until:string;quality_flags:ClientDocumentQualityFlag[];submitted_expiry_on:string|null};
-export type ClientDocumentEvent = {id:string;version_id:string|null;action:string;detail:string;occurred_at:string;actor_kind:"Staff"|"Client"};
+export type ClientDocumentEvent = {id:string;version_id:string|null;action:string;detail:string;occurred_at:string;actor_kind:"Staff"|"Client";actor_name?:string|null};
+export type ClientDocumentReviewNote = {id:string;document_version:number;note:string;created_at:string;employee_name:string};
+export type ClientDocumentTemplate = {id:string;title:string;instructions:string;expected_category:ClientDocumentRequest["expected_category"];due_days:number;enabled:boolean;revision:number};

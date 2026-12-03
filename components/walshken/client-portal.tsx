@@ -16,6 +16,7 @@ import { ClientDocuments } from "./client-documents";
 import { ClientFinance } from "./client-finance";
 import { ClientCalls } from "./client-calls";
 import { ClientEmpty, caseLink, dateLabel, type ClientCase } from "./client-ui";
+import { CaseFileOverviewPanel } from "./case-file-overview";
 
 type CaseDetails = {
   case:ClientCase;
@@ -51,17 +52,18 @@ function CaseRequests({details}:{details:CaseDetails}) {
     {details.requests.length?<ul className="client-list">{details.requests.map(item=><li key={item.id}><div><strong>{item.title}</strong>{item.instructions&&<p>{item.instructions}</p>}<small>{item.due_on?`Due ${dateLabel(item.due_on)}`:"No deadline set"}</small></div><CaseBadge status={item.status}/></li>)}</ul>:<ClientEmpty icon="file" title="No document requests"><p>Your representative can request documents for this case.</p></ClientEmpty>}
   </section>;
 }
-function CaseSummary({details}:{details:CaseDetails}) {
+function CaseSummary({details,unified=false,revision=0}:{details:CaseDetails;unified?:boolean;revision?:number}) {
   const item=details.case;
   return <>
     <section className="client-card client-case-summary"><div className="client-card-heading"><div><p className="client-eyebrow">{item.reference}</p><h2>{item.title}</h2><p>{item.service} · {countryName(item.country)}</p></div><CaseBadge status={item.client_status}/></div>
       <dl className="client-meta"><div><dt>Request received</dt><dd>{dateLabel(item.submitted_at??item.created_at)}</dd></div><div><dt>Application submitted</dt><dd>{dateLabel(item.application_submitted_on)||"Awaiting confirmation"}</dd></div></dl>
       <Representative item={item}/>
     </section>
+    {unified&&<CaseFileOverviewPanel key={item.id} caseId={item.id} audience="client" version={revision}/>}
     <CaseRequests details={details}/>
-    <section className="client-card"><div className="client-card-heading"><div><h2>Case activity</h2><p>Progress updates from your Walshken team.</p></div></div>
+    {!unified&&<section className="client-card"><div className="client-card-heading"><div><h2>Case activity</h2><p>Progress updates from your Walshken team.</p></div></div>
       {details.updates.length?<ol className="client-timeline">{details.updates.map(item=><li key={item.id}><div><h3>{item.title}</h3>{item.proposed_status&&<CaseBadge status={item.proposed_status}/>}</div><p>{item.body}</p><small>{dateLabel(item.published_at)}</small></li>)}</ol>:<ClientEmpty icon="history" title="Case received"><p>Published progress updates will appear here.</p></ClientEmpty>}
-    </section>
+    </section>}
   </>;
 }
 
@@ -87,7 +89,7 @@ function NewCase({done,cancel}:{done:(id:string)=>void;cancel:()=>void}){
   </section>;
 }
 
-export function ClientPortal({section,person,initialCase,appointmentId}:{section:ClientSection;person:{name:string;email:string};initialCase?:string;appointmentId?:string}){
+export function ClientPortal({section,person,initialCase,appointmentId,caseFile=false}:{section:ClientSection;person:{name:string;email:string};initialCase?:string;appointmentId?:string;caseFile?:boolean}){
   const [status,setStatus]=useState<Status>(),[cases,setCases]=useState<ClientCase[]>(),[details,setDetails]=useState<CaseDetails>(),[alerts,setAlerts]=useState<Alert[]>();
   const [finance,setFinance]=useState<Finance>(),[documents,setDocuments]=useState<{caseId:string;items:UploadedDocument[]}>();
   const [selected,setSelected]=useState(initialCase??""),[error,setError]=useState(""),[listError,setListError]=useState(""),[caseError,setCaseError]=useState("");
@@ -101,7 +103,7 @@ export function ClientPortal({section,person,initialCase,appointmentId}:{section
   const t=(key:ClientText,values?:Record<string,string>)=>translateClient(language.locale,key,values);
   const refresh=useCallback(()=>reload(value=>value+1),[]);
   const selectedCase=selected||cases?.[0]?.id;
-  const sensitive=["documents","contact","payments","agreements","profile","security","appointments","support"].includes(section);
+  const sensitive=["documents","contact","payments","agreements","profile","security","appointments","support",...(caseFile?["cases"]:[])].includes(section);
   useEffect(()=>{
     setSelected(initialCase??"");
     setMobile(false);setNewCase(false);
@@ -301,11 +303,14 @@ export function ClientPortal({section,person,initialCase,appointmentId}:{section
         </div>
       </div>}
       {caseError&&<p className="client-alert" role="alert">{caseError} <button className="client-text" onClick={refresh}>Retry</button></p>}
-      {section==="cases"&&active&&<><ClientJourney caseId={active.case.id} locale={language.locale}/><CaseSummary details={active}/></>}
+      {section==="cases"&&active&&<>{caseFile?<><CaseSummary details={active} unified revision={revision}/><ClientJourney caseId={active.case.id} locale={language.locale}/></>:<><ClientJourney caseId={active.case.id} locale={language.locale}/><CaseSummary details={active}/></>}</>}
       {section==="cases"&&<p><Link className="client-text" href="/customer?legacy=1">View earlier website inquiries <Icon name="external" size={15}/></Link></p>}
       {section==="documents"&&active&&<ClientDocuments key={active.case.id} caseId={active.case.id} masked={masked}/>}
       {section==="contact"&&active&&<div className="client-contact-layout"><ClientConversation key={active.case.id} caseId={active.case.id}/><ClientCalls audience="client" caseId={active.case.id}/></div>}
-      {(section==="payments"||section==="agreements")&&<ClientFinance section={section} masked={masked}/>}
+      {(section==="payments"||section==="agreements")&&<>
+        {caseFile&&initialCase&&<Link className="client-text" href={caseLink(section)}>Show all {section==="payments"?"invoices and payments":"agreements"}</Link>}
+        <ClientFinance section={section} masked={masked} caseId={caseFile?initialCase:undefined}/>
+      </>}
       {section==="notifications"&&<ClientAccountAlerts reload={refresh}/>}
       {section==="profile"&&<ClientAccount/>}
       {section==="appointments"&&(selectedCase?<ClientAppointments caseId={selectedCase} appointmentId={appointmentId} masked={masked}/>:cases&&<section className="client-card"><ClientEmpty title="Start a case before booking" icon="calendar"><Link className="client-text" href="/customer/cases">Open My cases</Link></ClientEmpty></section>)}

@@ -4,6 +4,8 @@ import {copyFileSync,mkdirSync,mkdtempSync,rmSync,symlinkSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {GET,POST} from "../app/api/customer/[action]/route.ts";
+import {POST as createStaffCase} from "../app/api/client-casework/route.ts";
+import {GET as readClientCase} from "../app/api/client-cases/route.ts";
 import {clientActor} from "../lib/walshken/customer.ts";
 import {purgeExpiredClientChallenges} from "../lib/walshken/client-auth.ts";
 import {notifyClient,processClientNotificationEmails} from "../lib/walshken/client-notifications.ts";
@@ -13,7 +15,8 @@ const root=process.cwd(), sandbox=mkdtempSync(join(tmpdir(),"walshken-client-ide
 symlinkSync(join(root,"drizzle"),join(sandbox,"drizzle"),"dir");
 const migrations=join(sandbox,"supabase","migrations");
 mkdirSync(migrations,{recursive:true});
-for(const migration of ["20261125231710_staff_unit_memberships.sql","20261127090000_client_identity.sql","20261127090200_client_cases.sql","20261128105000_client_preferences_and_mfa.sql"]){
+for(const migration of ["20261125231710_staff_unit_memberships.sql","20261127090000_client_identity.sql","20261127090200_client_cases.sql",
+  "20261128105000_client_preferences_and_mfa.sql","20261205090001_client_case_file.sql"]){
  copyFileSync(join(root,"supabase","migrations",migration),join(migrations,migration));
 }
 process.chdir(sandbox);
@@ -206,6 +209,38 @@ try {
  assert.equal(await purgeExpiredClientChallenges(db),1);
  assert.equal(await one(db,"SELECT id FROM client_auth_challenges WHERE id=?",signup.challengeId),null);
  console.log("PASS verified client registration, provider failures, OTP expiry and resend, onboarding legacy accounts, encrypted profiles and locked fields, notification privacy/retry, scoped sessions and idle/re-authentication, email change, reset, and closure");
+
+ process.env.WALSHKEN_CASE_FILE_ENABLED="1";
+ const started=credential("staff-created-applicant","Verified intake applicant"),onboarded=browser(75);
+ await run(db,"INSERT INTO services(id,name,description,icon) VALUES('qa-case-service','Fictional study service','Isolated test only','file')");
+ const intake={action:"create-applicant",name:started.name,email:started.email,phone:"+1 403 555 0123",title:"Intake experiment",
+   serviceId:"qa-case-service",country:"CA",applicationType:"Study permit",priority:"High",message:"Private intake record"};
+ const intakeRequest=(actor,body)=>createStaffCase(new Request(origin+"/api/client-casework",{
+   method:"POST",headers:{origin,cookie:actor.cookie,"content-type":"application/json"},body:JSON.stringify(body),
+ }));
+ assert.equal((await intakeRequest(peer,intake)).status,401);
+ const created=await intakeRequest(administrator,intake),caseData=await created.json();
+ assert.equal(created.status,201,JSON.stringify(caseData));
+ const pending=await one(db,"SELECT id,case_intake_pending_at,email_verified_at FROM customers WHERE email=?",started.email);
+ assert(pending.case_intake_pending_at&&!pending.email_verified_at);
+ assert.equal((await one(db,"SELECT customer_id FROM client_cases WHERE id=?",caseData.id)).customer_id,pending.id);
+ assert.equal((await intakeRequest(administrator,intake)).status,409);
+ await request("sign-in",401,started,onboarded);
+ const recovery=await request("password-reset",202,{email:started.email},onboarded);
+ assert(recovery.challengeId&&!/Enter \d{6}/.test(outgoing.at(-1).text));
+ const activation=await request("sign-up",202,registration(started),onboarded);
+ await run(db,"UPDATE client_auth_challenges SET resend_after=? WHERE id=?",beyond(-100),activation.challengeId);
+ await request("resend",202,{challengeId:activation.challengeId},onboarded);
+ await request("verify",200,{challengeId:activation.challengeId,code:codeFor(started.email)},onboarded);
+ const claimed=await request("status",200,undefined,onboarded);
+ assert.equal(claimed.id,pending.id,"Verified enrollment must claim the existing applicant identity");
+ assert.equal((await request("profile",200,undefined,onboarded)).profile.phone,intake.phone);
+ const caseList=await readClientCase(new Request(origin+"/api/client-cases",{headers:{cookie:onboarded.cookie}}));
+ assert.equal(caseList.status,200);
+ assert.deepEqual((await caseList.json()).cases.map(row=>row.id),[caseData.id]);
+ assert.equal((await one(db,"SELECT case_intake_pending_at FROM customers WHERE id=?",pending.id)).case_intake_pending_at,null);
+ await request("verify",400,{challengeId:activation.challengeId,code:codeFor(started.email)},onboarded);
+ console.log("PASS staff-created applicant, preserved case ownership after OTP activation, duplicate protection and password-reset gating");
 } finally {
  globalThis.fetch=originalFetch;
 }

@@ -1,5 +1,6 @@
 import {clientActor} from "@/lib/walshken/client-sessions";
-import {clientPortalEnabled,withClientDb} from "@/lib/walshken/client-feature";
+import {caseFileEnabled,clientPortalEnabled,withClientDb} from "@/lib/walshken/client-feature";
+import {clientCaseFor} from "@/lib/walshken/client-cases";
 import {clientAgreementAction,clientFinanceSummary,financeDownload,financeView} from "@/lib/walshken/client-finance";
 import {createCheckout} from "@/lib/walshken/client-finance-payments";
 import {checkOrigin,database,fail,handleError,json,orgId,payload,pick,str,throttle} from "@/lib/walshken/server";
@@ -14,8 +15,11 @@ export async function GET(request:Request) {
   try{
     requireFinance();
     const db=database(),actor=await clientActor(db,request);
-    const params=new URL(request.url).searchParams,scope={orgId,customerId:actor.id};
+    const params=new URL(request.url).searchParams;
+    const caseId=caseFileEnabled()?str(params.get("caseId"),"case",80,false)||undefined:undefined;
+    const scope={orgId,customerId:actor.id,caseId};
     return await withClientDb(db,actor.id,async tx=>{
+      if(caseId)await clientCaseFor(tx,actor.id,caseId);
       if(params.has("kind")){
         await throttle(tx,"client-finance-download:"+actor.id,40,60_000);
         return financeDownload(tx,scope,params);

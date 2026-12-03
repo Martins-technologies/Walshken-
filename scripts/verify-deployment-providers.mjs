@@ -1,3 +1,21 @@
+if (process.env.VERCEL_ENV === "preview" && process.env.WALSHKEN_CASE_FILE_ENABLED === "1") {
+  try {
+    const { database } = await import("../lib/walshken/server.ts");
+    const scope = await database().prepare(`SELECT current_schema() AS schema_name, current_user AS login_name,
+      to_regclass('client_case_filings') IS NOT NULL AS case_file_installed,
+      to_regclass('public.client_cases') IS NULL AS no_production_cases,
+      to_regclass('public.employees') IS NULL AS no_production_employees,
+      NOT has_schema_privilege(current_user,current_schema(),'CREATE') AS restricted_login`, []).first();
+    const schema = process.env.WALSHKEN_CLIENT_PREVIEW_SCHEMA;
+    if (!schema || scope?.schema_name !== schema || scope.login_name !== schema + "_runtime"
+      || !scope.case_file_installed || !scope.no_production_cases || !scope.no_production_employees
+      || !scope.restricted_login) throw new Error();
+    console.log("PASS case file Preview database isolation and schema");
+  } catch {
+    throw new Error("Case file Preview could not verify its isolated database and migrations.");
+  }
+}
+
 // Opt-in deployment preflight. Resolve the same saved settings and document
 // bucket as the running application. Never print credentials or provider errors.
 const verification = process.env.WALSHKEN_VERIFY_SERVER_INTEGRATIONS;

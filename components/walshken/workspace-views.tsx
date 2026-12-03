@@ -12,6 +12,7 @@ import { Messages } from "./messages";
 import { DocumentWorkspace } from "./documents";
 import {WorkforceWorkspace} from "./workforce";
 import { TaskWorkspace } from "./tasks";
+import { StaffAssignedCaseFollowups } from "./case-file-followups";
 import { StaffSecurity } from "./staff-security";
 
 import { useCallback, useEffect, useState } from "react";
@@ -40,7 +41,7 @@ export type ViewData = {clientBilling?:boolean;
   auditFilters?:import("./staff-governance").AuditFilters;
   calculatorId?:string;
   managedCalendar?: boolean; calendar?: StaffCalendarData;
-  managedHolidays?:boolean;managedPayroll?:boolean;managedWorkforce?:boolean;managedTasks?:boolean;taskSummary?:{today:number;overdue:number;pending:number;open:number};
+  managedHolidays?:boolean;managedPayroll?:boolean;managedWorkforce?:boolean;managedTasks?:boolean;caseFollowupsEnabled?:boolean;taskSummary?:{today:number;overdue:number;pending:number;open:number};
   performanceOnly?:boolean;
   managementTeams?:boolean; unitMemberships?:RecordRow[];
   managedDocuments?:boolean;documentStorageEnabled?:boolean;documentBucket?:string;
@@ -287,7 +288,10 @@ export function WorkspaceViews({section,actor,allowed,data,refresh,setQuery}:{se
   if(section==="client-casework")return <ClientCasework/>;
   if(section==="privacy")return <StaffPrivacy data={data as PrivacyData} refresh={refresh}/>;
   if(section==="dashboard")return <Overview actor={actor} allowed={allowed} data={data} refresh={refresh}/>;
-  if(section==="tasks")return data.managedTasks?<TaskWorkspace actor={actor} initial={data}/>:<Tasks actor={actor} data={data} refresh={refresh}/>;
+  if(section==="tasks")return data.managedTasks?<>
+    <TaskWorkspace actor={actor} initial={data}/>
+    {data.caseFollowupsEnabled&&<StaffAssignedCaseFollowups/>}
+  </>:<Tasks actor={actor} data={data} refresh={refresh}/>;
   if(["attendance","shifts","timesheets","leave"].includes(section))return <TimeViews section={section} actor={actor} data={data} refresh={refresh}/>;
   if(section==="calendar"&&data.managedCalendar&&data.calendar)return <StaffCalendar data={data.calendar} refresh={refresh} setQuery={setQuery}/>;
   if(section==="calendar")return <Calendar actor={actor} data={data}/>;

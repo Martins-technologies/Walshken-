@@ -1,22 +1,29 @@
 import {all,audit,canSuper,date,fail,id,integer,now,one,pick,run,str,type Actor,type Db} from "./server";
-import {clientCaseFor,staffCaseFor,notifyCaseStaff,type ClientCase} from "./client-cases";
+import {canAdministerCase,clientCaseFor,staffCaseFor,notifyCaseStaff,type ClientCase} from "./client-cases";
 import {notifyClient} from "./client-notifications";
 import {checkoutMode,verifyStripeRefund} from "./client-finance-payments";
-import {clientPaymentSchedules,setClientPaymentPlan} from "./client-payment-plans";
+import {clientPaymentSchedules,paidOnInvoice,setClientPaymentPlan} from "./client-payment-plans";
+import {caseFileEnabled} from "./client-feature";
+import {manualPaymentJoins,manualPaymentProjection,recordManualPayment,reverseManualPayment} from "./client-manual-finance";
 import {
   agreementColumns,agreementHash,agreementJoins,digestFinance,electronicConsentVersion,financeActivity,financeItemRows,financeTerms,
-  invoiceColumns,invoiceCurrencies,type AgreementVersion,type Invoice,type InvoiceItem,type Payment,type SignatureEvidence,
+  invoiceColumns,invoiceCurrencies,invoiceSettlementSql,manualPaymentMethods,type AgreementVersion,type CaseFinanceTotal,type Invoice,type InvoiceItem,type Payment,type SignatureEvidence,
 } from "./client-finance-records";
 
 type FinanceScope={customerId:string;orgId:string;caseId?:string};
 type FinanceClient={id:string;name:string;email:string;sessionId:string};
 const issuerLabel="issuer legal name";
 const invoiceJoins="FROM client_invoices i JOIN client_cases c ON c.id=i.case_id AND c.org_id=i.org_id AND c.customer_id=i.customer_id";
-const verifiedPaid=`COALESCE((SELECT SUM(p.amount_minor) FROM client_payments p WHERE p.org_id=i.org_id AND p.invoice_id=i.id AND p.status='Paid'),0)`;
 const financeKinds=["invoice","receipt","agreement"] as const;
 
 function canManageFinance(actor:Actor) {
   return canSuper(actor)||actor.role==="admin";
+}
+
+async function administrativeFinanceCase(db:Db,actor:Actor,caseId:string,lock=false) {
+  const row=await staffCaseFor(db,actor,caseId,lock,"representative");
+  if(caseFileEnabled()&&!await canAdministerCase(db,actor,row))return fail(403,"This case is outside your financial administration scope.");
+  return row;
 }
 function caseScope(c:ClientCase):FinanceScope {
   return {customerId:c.customer_id,orgId:c.org_id,caseId:c.id};
@@ -27,7 +34,7 @@ function scopeArgs(scope:FinanceScope) {
 
 export async function clientFinanceSummary(db:Db,scope:FinanceScope) {
   const [balances,agreements]=await Promise.all([
-    all<{currency:Invoice["currency"];amount_minor:string;invoices:number}>(db,`SELECT i.currency,SUM(i.total_minor-${verifiedPaid})::text AS amount_minor,COUNT(*)::int AS invoices
+    all<{currency:Invoice["currency"];amount_minor:string;invoices:number}>(db,`SELECT i.currency,SUM(i.total_minor-${invoiceSettlementSql()})::text AS amount_minor,COUNT(*)::int AS invoices
       FROM client_invoices i WHERE i.org_id=? AND i.customer_id=? AND (?='' OR i.case_id=?) AND i.status IN ('Open','Processing')
       GROUP BY i.currency ORDER BY i.currency`,...scopeArgs(scope)),
     one<{pending_agreements:number}>(db,`SELECT COUNT(*)::int AS pending_agreements
@@ -39,10 +46,24 @@ export async function clientFinanceSummary(db:Db,scope:FinanceScope) {
     pendingAgreements:agreements?.pending_agreements??0,balances};
 }
 
+function financeTotals(db:Db,scope:FinanceScope) {
+  return all<CaseFinanceTotal>(db,`WITH bills AS (
+    SELECT i.currency,i.total_minor,${invoiceSettlementSql()} AS received_minor FROM client_invoices i
+    WHERE i.org_id=? AND i.customer_id=? AND (?='' OR i.case_id=?) AND i.status IN ('Open','Processing','Paid')
+  )
+  SELECT currency,SUM(total_minor)::text AS invoiced_minor,SUM(received_minor)::text AS received_minor,
+    SUM(total_minor-received_minor)::text AS outstanding_minor FROM bills GROUP BY currency ORDER BY currency`,...scopeArgs(scope));
+}
+
+export async function caseFinancialTotals(db:Db,c:Pick<ClientCase,"org_id"|"customer_id"|"id">) {
+  return financeTotals(db,{orgId:c.org_id,customerId:c.customer_id,caseId:c.id});
+}
+
 export async function financeView(db:Db,scope:FinanceScope,actor?:Actor) {
-  const [invoices,payments,agreements,mode,activity]=await Promise.all([
+  const extended=caseFileEnabled();
+  const [invoices,stripePayments,agreements,mode,activity,totals,manualPayments]=await Promise.all([
     all<Invoice & {paid_minor:number;payment_blocked:boolean;active_payment:boolean}>(db,`SELECT ${invoiceColumns},
-      ${verifiedPaid}::int AS paid_minor,
+      ${invoiceSettlementSql()}::int AS paid_minor,
       EXISTS(SELECT 1 FROM client_payments p WHERE p.org_id=i.org_id AND p.invoice_id=i.id AND p.status='Review') AS payment_blocked,
       EXISTS(SELECT 1 FROM client_payments p WHERE p.org_id=i.org_id AND p.invoice_id=i.id AND p.status IN ('Creating','Pending','Processing')) AS active_payment
       ${invoiceJoins} WHERE i.org_id=? AND i.customer_id=? AND (?='' OR i.case_id=?) ${actor?"":"AND i.status<>'Draft'"}
@@ -56,9 +77,16 @@ export async function financeView(db:Db,scope:FinanceScope,actor?:Actor) {
       WHERE g.org_id=? AND g.customer_id=? AND (?='' OR g.case_id=?) ${actor?"":"AND v.published_at IS NOT NULL"}
       ORDER BY v.created_at DESC,v.version DESC LIMIT 100`,...scopeArgs(scope)),
     checkoutMode(db),
-    actor?all(db,`SELECT action,entity_id,summary,created_at FROM client_finance_activity
-      WHERE org_id=? AND customer_id=? AND case_id=? ORDER BY created_at DESC,id DESC LIMIT 100`,scope.orgId,scope.customerId,scope.caseId):[],
+    actor?all(db,`SELECT a.action,a.entity_id,a.summary,a.created_at,e.name AS author FROM client_finance_activity a
+      LEFT JOIN employees e ON e.id=a.employee_id AND e.org_id=a.org_id
+      WHERE a.org_id=? AND a.customer_id=? AND a.case_id=? ORDER BY a.created_at DESC,a.id DESC LIMIT 100`,scope.orgId,scope.customerId,scope.caseId):[],
+    extended?financeTotals(db,scope):[],
+    extended?all<Payment>(db,`SELECT ${manualPaymentProjection}
+      ${actor?",(SELECT e.name FROM client_finance_activity a JOIN employees e ON e.id=a.employee_id AND e.org_id=a.org_id WHERE a.org_id=p.org_id AND a.entity_id=p.id AND a.action='Manual payment recorded' LIMIT 1) AS recorded_by":""}
+      ${manualPaymentJoins} WHERE i.org_id=? AND i.customer_id=? AND (?='' OR i.case_id=?)
+      ORDER BY p.created_at DESC,p.id DESC LIMIT 150`,...scopeArgs(scope)):[],
   ]);
+  const payments=extended?[...stripePayments,...manualPayments].sort((a,b)=>b.created_at.localeCompare(a.created_at)||b.id.localeCompare(a.id)).slice(0,150):stripePayments;
   const byInvoice=new Map<string,InvoiceItem[]>();
   const invoiceIds=invoices.map(row=>row.id);
   const [items,schedules]=await Promise.all([
@@ -71,6 +99,7 @@ export async function financeView(db:Db,scope:FinanceScope,actor?:Actor) {
   return {invoices:invoices.map(row=>({...row,items:byInvoice.get(row.id)??[],
     balance_minor:row.status==="Void"?0:row.total_minor-row.paid_minor,
     payment_plan:schedules.get(row.id)??{mode:"Full",installments:[]}})),payments,agreements,checkoutMode:mode,activity,
+    ...(extended?{totals,...(actor?{manualPaymentMethods}:{})}:{}),
     ...(actor?{canManage:canManageFinance(actor)}:{})};
 }
 
@@ -112,14 +141,14 @@ async function writeFinanceAudit(db:Db,actor:Actor,c:ClientCase,action:string,ta
 }
 
 async function reconcilePayment(db:Db,actor:Actor,caseId:string,paymentId:string) {
-  const c=await staffCaseFor(db,actor,caseId);
+  const c=await administrativeFinanceCase(db,actor,caseId);
   const payment=await one<Payment>(db,`SELECT p.*,i.invoice_number FROM client_payments p JOIN client_invoices i
     ON i.id=p.invoice_id AND i.org_id=p.org_id WHERE p.id=? AND i.org_id=? AND i.case_id=? AND i.customer_id=? AND p.status='Review'`,
     paymentId,c.org_id,c.id,c.customer_id);
   if(!payment)return fail(404,"Payment reconciliation is unavailable for this case.");
   await verifyStripeRefund(db,payment);
   return db.transaction(async tx=>{
-    const current=await staffCaseFor(tx,actor,caseId,true);
+    const current=await administrativeFinanceCase(tx,actor,caseId,true);
     const invoice=await invoiceFor(tx,caseScope(current),payment.invoice_id,true);
     const changed=await run(tx,`UPDATE client_payments SET status='Refunded',updated_at=?
       WHERE id=? AND org_id=? AND invoice_id=? AND status='Review' AND provider_reference=?`,
@@ -135,10 +164,16 @@ async function reconcilePayment(db:Db,actor:Actor,caseId:string,paymentId:string
 export async function staffFinanceAction(db:Db,actor:Actor,data:Record<string,unknown>) {
   if(!canManageFinance(actor))return fail(403,"Only an authorized case administrator can manage invoices or agreements.");
   const caseId=str(data.caseId,"case",80);
-  const action=pick(data.action,["invoice-save","invoice-issue","invoice-void","payment-plan","payment-reconcile","agreement-save","agreement-publish","agreement-withdraw"] as const,"finance action");
+  const action=pick(data.action,["invoice-save","invoice-issue","invoice-void","payment-plan","payment-reconcile","manual-payment-record","manual-payment-reverse",
+    "agreement-save","agreement-publish","agreement-withdraw"] as const,"finance action");
   if(action==="payment-reconcile")return reconcilePayment(db,actor,caseId,str(data.id,"payment attempt",80));
   return db.transaction(async tx=>{
-    const c=await staffCaseFor(tx,actor,caseId,true),scope=caseScope(c),at=now();
+    const c=await administrativeFinanceCase(tx,actor,caseId,true),scope=caseScope(c),at=now();
+    if(action==="manual-payment-record"||action==="manual-payment-reverse"){
+      if(!caseFileEnabled())return fail(404,"Manual payment recording is unavailable.");
+      const invoice=await invoiceFor(tx,scope,str(data.id,"invoice",80),true);
+      return action==="manual-payment-record"?recordManualPayment(tx,actor,c,invoice,data):reverseManualPayment(tx,actor,c,invoice,data);
+    }
     if(action==="payment-plan"){
       const invoice=await invoiceFor(tx,scope,str(data.id,"invoice",80),true);
       const result=await setClientPaymentPlan(tx,invoice,actor.id,data);
@@ -186,7 +221,8 @@ export async function staffFinanceAction(db:Db,actor:Actor,data:Record<string,un
           href:"/customer/payments",dedupeKey:"invoice-issued:"+invoice.id});
         return {id:invoice.id,message:"Invoice issued and the client was notified."};
       }
-      if(invoice.status!=="Open"||await one(tx,"SELECT id FROM client_payments WHERE invoice_id=? AND status IN ('Creating','Pending','Processing','Paid','Review')",invoice.id)){
+      if(invoice.status!=="Open"||(await paidOnInvoice(tx,invoice)).amount>0
+        ||await one(tx,"SELECT id FROM client_payments WHERE org_id=? AND invoice_id=? AND status IN ('Creating','Pending','Processing','Review')",c.org_id,invoice.id)){
         return fail(409,"Only an unpaid invoice with no active checkout can be voided.");
       }
       const reason=financeTerms(data.reason,"void reason",500);
@@ -284,9 +320,13 @@ export async function financeDownload(db:Db,scope:FinanceScope,params:URLSearchP
     }
     return financePdfResponse(await agreementPdf(version),"walshken-agreement-v"+version.version);
   }
-  const payment=kind==="receipt"?await one<Payment>(db,`SELECT p.*,i.invoice_number FROM client_payments p
+  let payment=kind==="receipt"?await one<Payment>(db,`SELECT p.*,i.invoice_number FROM client_payments p
     JOIN client_invoices i ON i.id=p.invoice_id AND i.org_id=p.org_id WHERE p.id=? AND i.org_id=? AND i.customer_id=?
       AND (?='' OR i.case_id=?) AND p.status='Paid'`,target,...scopeArgs(scope)):null;
+  if(kind==="receipt"&&!payment&&caseFileEnabled()){
+    payment=await one<Payment>(db,`SELECT ${manualPaymentProjection} ${manualPaymentJoins}
+      WHERE p.id=? AND i.org_id=? AND i.customer_id=? AND (?='' OR i.case_id=?)`,target,...scopeArgs(scope));
+  }
   if(kind==="receipt"&&!payment)return fail(404,"Verified payment receipt unavailable.");
   const invoice=await invoiceFor(db,scope,payment?.invoice_id??target);
   if(invoice.status==="Draft"||!invoice.invoice_number)return fail(404,"The invoice PDF is available after issuing.");

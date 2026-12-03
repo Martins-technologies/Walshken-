@@ -51,11 +51,12 @@ function requirePreviewStorage() {
   if (!clientPreviewDocumentObjects()) return fail(503, "Preview document storage is unavailable in this environment.");
 }
 
-export async function storeClientObject(db:Db, org:string, customer:string, key:string, backend:ClientStorageBackend, bytes:Buffer, mime:string) {
+export async function storeClientObject(db:Db, org:string, customer:string, key:string, backend:ClientStorageBackend, bytes:Buffer, mime:string,applicantVisible?:boolean) {
   requireClientObjectKey(key);
   if (backend === "preview-db") {
     requirePreviewStorage();
-    await run(db, "INSERT INTO client_preview_document_objects(storage_key,org_id,customer_id,mime,body,created_at) VALUES(?,?,?,?,?,?)",key,org,customer,mime,bytes,now());
+    if(applicantVisible===undefined)await run(db, "INSERT INTO client_preview_document_objects(storage_key,org_id,customer_id,mime,body,created_at) VALUES(?,?,?,?,?,?)",key,org,customer,mime,bytes,now());
+    else await run(db, "INSERT INTO client_preview_document_objects(storage_key,org_id,customer_id,mime,body,created_at,applicant_visible) VALUES(?,?,?,?,?,?,?)",key,org,customer,mime,bytes,now(),applicantVisible);
     return;
   }
   const settings=await clientStorage(db), client=storageClient(settings);

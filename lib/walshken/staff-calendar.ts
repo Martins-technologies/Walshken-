@@ -4,6 +4,7 @@ import { localInstant } from "./attendance-rules";
 import { calendarTeams } from "./collaboration";
 import { holidayDataset, holidaysEnabled, readRule } from "./holiday-access";
 import { holidayDates } from "./canadian-calendars";
+import { caseFollowupCalendarRows } from "./client-case-followups";
 import type { CompanyHoliday, HolidayAssignment, HolidayRule } from "./holiday-types";
 import { payScope, payrollDataset, payrollEnabled } from "./payroll-access";
 import { projectLifecycleEnabled, projectScope } from "./project-authority";
@@ -270,7 +271,7 @@ export async function staffCalendar(db: Db, actor: Actor, params: URLSearchParam
   const stage = workDataset();
   const records = workforceEnabled() && selected.length > 0;
   const requestedType = (...types: CalendarKind[]) => kinds.length === 0 || types.some(type => kinds.includes(type));
-  const [shifts, tasks, meetings, leave, absences, sheets, corrections, swaps, paydays, holidays, taskDepartments, projects] = await Promise.all([
+  const [shifts, tasks, meetings, leave, absences, sheets, corrections, swaps, paydays, holidays, taskDepartments, projects, caseFollowups] = await Promise.all([
     records ? all<Timed & { location: string; state: string }>(db, `SELECT s.id,s.title,s.starts_at,s.ends_at,s.employee_id,s.location,s.state
       FROM shifts s WHERE s.org_id=? AND s.release_stage=? AND s.workflow_version=1 AND s.state IN ('Published'${personal ? "" : ",'Draft'"})
       AND s.starts_at<? AND s.ends_at>? AND s.employee_id IN(${ids})`, actor.org_id, stage, end, start, rosterJson) : [],
@@ -324,6 +325,7 @@ export async function staffCalendar(db: Db, actor: Actor, params: URLSearchParam
       AND t.employee_id IN(${ids})`, actor.org_id, taskDataset(), JSON.stringify(people.map(person => person.id))) : [],
     projectLifecycleEnabled() && taskPeople.length && requestedType("project")
       ? projectDates(db,actor,taskPeople,filters.department,from,to) : [],
+    requestedType("task") ? caseFollowupCalendarRows(db,actor,selected.map(person=>person.id),start,end) : [],
   ]);
   const entries: CalendarEntry[] = [...holidays.entries];
   const appendDate = (id: string, kind: CalendarKind, title: string, day: string, people: string[], status?: string, href?: string, endDate = day) => {
@@ -346,6 +348,11 @@ export async function staffCalendar(db: Db, actor: Actor, params: URLSearchParam
   }
   for (const project of projects) appendDate(project.id,"project",project.title,project.due_on,project.people,project.status,
     link("projects",{project:project.project_id}));
+  for (const followup of caseFollowups) {
+    const due = new Date(followup.due_at).toISOString();
+    appendTimed("case-followup:"+followup.id,"task",followup.title,due,due,[followup.employee_id],followup.status,
+      link("client-casework",{case:followup.case_id,tab:"followups",followup:followup.id}));
+  }
   const meetingRows = new Map<string, CalendarEntry>();
   for (const meeting of meetings) {
     const endsAt = meeting.ended_at ? new Date(Math.min(Date.parse(meeting.ended_at), Date.parse(meeting.ends_at))).toISOString() : meeting.ends_at;

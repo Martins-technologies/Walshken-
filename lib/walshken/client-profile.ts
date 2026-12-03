@@ -45,6 +45,18 @@ function parsePhone(input:unknown,label:string) {
   }
   return value;
 }
+
+export async function clientCaseContact(db:Db,actor:Customer) {
+  return (await loadProfile(db,actor)).details.phone;
+}
+
+export async function saveClientIntakePhone(db:Db,customerId:string,input:unknown) {
+  const phone=parsePhone(input,"phone number");
+  if(!phone)return;
+  const details=await encryptSettings(context(customerId),{details:JSON.stringify({phone})});
+  await run(db,"INSERT INTO client_profiles(customer_id,encrypted_details,updated_at) VALUES (?,?,?)",customerId,details,now());
+  await recordClientProfileChange(db,customerId,"Company","Profile updated",["phone"]);
+}
 function parseCountry(input:unknown) {
   return input ? country(input) : "";
 }

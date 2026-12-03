@@ -29,6 +29,8 @@ const files=[
  "20261127090600_client_finance.sql",
  "20261128104000_client_payment_plans.sql",
  "20261128105000_client_preferences_and_mfa.sql",
+ "20261205090001_client_case_file.sql",
+ "20261205090200_client_manual_payments.sql",
 ];
 for(const [index,file] of files.entries())copyFileSync(join(repo,"supabase","migrations",file),join(sandbox,"drizzle",String(100+index).padStart(4,"0")+"_"+file));
 copyFileSync(join(repo,"public","payroll-font.ttf"),join(sandbox,"public","payroll-font.ttf"));
@@ -49,7 +51,7 @@ async function request(path,actor,body,expected=200,options={}){
   headers:{Origin:options.origin??site,...(actor?{Cookie:actor.cookie}:{}),...(body?{"Content-Type":"application/json"}:{}),...options.headers},
   body:body?(typeof body==="string"?body:JSON.stringify(body)):undefined,
  }));
- if(result.status!==expected)assert.fail(`Expected ${expected}, received ${result.status} for ${path} ${body?.action??""}: ${await result.text()}`);
+ if(![expected].flat().includes(result.status))assert.fail(`Expected ${expected}, received ${result.status} for ${path} ${body?.action??""}: ${await result.text()}`);
  return result;
 }
 const get=async(path,actor,expected=200)=>(await request(path,actor,null,expected)).json();
@@ -360,4 +362,118 @@ try {
  assert.equal(checkoutCalls>=4,true);
 } finally {globalThis.fetch=actualFetch;}
 console.log("PASS installment plans, reminders, custom partials, concurrent checkout, exact balance, sequential receipts and authorized Stripe refund reconciliation");
+
+process.env.WALSHKEN_CASE_FILE_ENABLED="1";
+const manualClient=await customer("Applicant finance fixture"),manualCase=randomUUID();
+const clerk=await staff("super_admin","Case ledger administrator"),teamMember=await staff("employee","Case document reviewer");
+await query(`INSERT INTO client_cases(id,org_id,customer_id,reference,title,service,country,assigned_employee_id,representative_name,created_at,updated_at)
+  VALUES(?,'walshken',?,'CASE-LEDGER','Manual ledger case','Immigration','CA',?,'Representative',?,?)`,manualCase,manualClient.id,assigned.id,stamp,stamp).run();
+const membership=randomUUID();
+await query(`INSERT INTO client_case_team_members(id,org_id,case_id,employee_id,assigned_by,assigned_at)
+  VALUES(?,'walshken',?,?,?,?)`,membership,manualCase,teamMember.id,clerk.id,stamp).run();
+const financePath="/staff?caseId="+manualCase;
+await get(financePath,teamMember,404);
+await query("UPDATE client_case_team_members SET ended_by=?,ended_at=? WHERE id=?",clerk.id,stamp,membership).run();
+await query(`INSERT INTO client_case_team_members(id,org_id,case_id,employee_id,can_view_finance,assigned_by,assigned_at)
+  VALUES(?,'walshken',?,?,true,?,?)`,randomUUID(),manualCase,teamMember.id,clerk.id,stamp).run();
+assert.equal((await get(financePath,teamMember)).canManage,false);
+const ledgerInvoice=(await post("/staff",clerk,{...base,caseId:manualCase,items:[{description:"Consultation and case work",quantity:1,unitMinor:20000,taxBps:0}]})).id;
+await post("/staff",clerk,{caseId:manualCase,action:"invoice-issue",id:ledgerInvoice});
+const ledgerEntry={
+  caseId:manualCase,action:"manual-payment-record",id:ledgerInvoice,entry:randomUUID(),amountMinor:15000,
+  receivedOn:stamp.slice(0,10),method:"E-transfer",reference:"TEST-TRANSFER-150",notes:"Private ledger verification memo",confirmed:true,
+};
+await post("/staff",teamMember,ledgerEntry,403);
+await post("/staff",scopedAdmin,ledgerEntry,404);
+await post("/staff",clerk,{...ledgerEntry,confirmed:false},400);
+await post("/staff",clerk,{...ledgerEntry,receivedOn:future.slice(0,10)},400);
+assert.equal((await post("/staff",clerk,ledgerEntry)).id,ledgerEntry.entry);
+assert.equal((await post("/staff",clerk,ledgerEntry)).id,ledgerEntry.entry);
+await post("/staff",clerk,{...ledgerEntry,notes:"Different verification memo"},409);
+await post("/staff",clerk,{...ledgerEntry,entry:randomUUID(),amountMinor:1},409);
+const ledgerView=await get("?caseId="+manualCase,manualClient);
+assert.equal(ledgerView.invoices[0].balance_minor,5000);
+assert.deepEqual(ledgerView.totals,[{currency:"CAD",invoiced_minor:"20000",received_minor:"15000",outstanding_minor:"5000"}]);
+assert.equal(ledgerView.payments.length,1);
+assert.equal(ledgerView.payments[0].manual_method,"E-transfer");
+assert.equal(ledgerView.payments[0].received_on,ledgerEntry.receivedOn);
+assert.equal(ledgerView.payments[0].recorded_by,undefined);
+assert.doesNotMatch(JSON.stringify(ledgerView),/Private ledger verification memo|Case ledger administrator/);
+const ownStaffView=await get(financePath,clerk);
+assert.equal(ownStaffView.payments[0].recorded_by,"Case ledger administrator");
+assert.match(ownStaffView.activity.find(row=>row.action==="Manual payment recorded").summary,/Private ledger verification memo/);
+await get("?caseId="+manualCase,owner,404);
+await get("?kind=receipt&id="+ledgerEntry.entry,owner,404);
+const manualReceipt=await request("?kind=receipt&id="+ledgerEntry.entry,manualClient);
+assert.equal(Buffer.from(await manualReceipt.arrayBuffer()).subarray(0,5).toString(),"%PDF-");
+assert.match(manualReceipt.headers.get("content-disposition"),/MR-/);
+
+const finalPayments=await Promise.all(["A","B"].map(suffix=>request("/staff",clerk,{
+  ...ledgerEntry,entry:randomUUID(),reference:"TEST-COMPETING-"+suffix,amountMinor:5000,
+},[200,409])));
+assert.deepEqual(finalPayments.map(response=>response.status).sort(),[200,409]);
+const fullInvoice=(await get("?caseId="+manualCase,manualClient)).invoices[0];
+assert.equal(fullInvoice.status,"Paid");
+assert.equal(fullInvoice.balance_minor,0);
+await assert.rejects(query("UPDATE client_manual_payments SET amount_minor=1 WHERE id=?",ledgerEntry.entry).run(),/immutable/);
+await assert.rejects(query("UPDATE client_invoices SET status='Open' WHERE id=?",ledgerInvoice).run(),/immutable/);
+const reversal={caseId:manualCase,action:"manual-payment-reverse",id:ledgerInvoice,paymentId:ledgerEntry.entry,reason:"Internal correction evidence"};
+await post("/staff",assigned,reversal,403);
+await post("/staff",clerk,reversal);
+await post("/staff",clerk,reversal);
+const corrected=await get("?caseId="+manualCase,manualClient);
+assert.equal(corrected.invoices[0].status,"Open");
+assert.deepEqual(corrected.totals,[{currency:"CAD",invoiced_minor:"20000",received_minor:"5000",outstanding_minor:"15000"}]);
+assert.equal(corrected.payments.find(row=>row.id===ledgerEntry.entry).status,"Reversed");
+assert.doesNotMatch(JSON.stringify(corrected),/Internal correction evidence/);
+await assert.rejects(query("DELETE FROM client_manual_payment_reversals WHERE payment_id=?",ledgerEntry.entry).run(),/immutable/);
+assert.equal((await get("?summary=1",manualClient)).balances[0].amount_minor,"15000");
+
+const usdInvoice=(await post("/staff",clerk,{...base,caseId:manualCase,currency:"USD",items:[{description:"Additional service",quantity:1,unitMinor:7500,taxBps:0}]})).id;
+await post("/staff",clerk,{caseId:manualCase,action:"invoice-issue",id:usdInvoice});
+assert.deepEqual((await get("?caseId="+manualCase,manualClient)).totals,[
+  {currency:"CAD",invoiced_minor:"20000",received_minor:"5000",outstanding_minor:"15000"},
+  {currency:"USD",invoiced_minor:"7500",received_minor:"0",outstanding_minor:"7500"},
+]);
+await post("/staff",clerk,{...ledgerEntry,entry:randomUUID(),amountMinor:4000});
+assert.equal((await get("?summary=1",manualClient)).balances[0].amount_minor,"11000");
+
+let providerAmount;
+globalThis.fetch=async(url,options)=>{
+  assert.equal(url,"https://api.stripe.com/v1/checkout/sessions");
+  providerAmount=options.body.get("line_items[0][price_data][unit_amount]");
+  return Response.json({id:"cs_test_CombinedBalance",url:"https://checkout.stripe.com/c/pay/combined",
+    expires_at:Math.floor(Date.now()/1000)+3600,livemode:false});
+};
+try {
+  await post("",manualClient,{action:"checkout",id:ledgerInvoice});
+  assert.equal(providerAmount,"11000","Stripe checkout must subtract settled manual payments");
+  await post("/staff",clerk,{...ledgerEntry,entry:randomUUID(),reference:"TEST-WHILE-CHECKOUT",amountMinor:100},409);
+  const second=(await get("?caseId="+manualCase,manualClient)).payments.find(row=>row.status==="Paid"&&row.manual_method);
+  await post("/staff",clerk,{...reversal,paymentId:second.id},409);
+} finally {globalThis.fetch=actualFetch;}
+
+await query("GRANT SELECT,INSERT ON client_manual_payments,client_manual_payment_reversals,client_finance_activity TO finance_qa_runtime").run();
+await query("GRANT SELECT ON client_payments TO finance_qa_runtime").run();
+await query("GRANT UPDATE (status) ON client_invoices TO finance_qa_runtime").run();
+await query("GRANT EXECUTE ON FUNCTION client_manual_paid_total(text,text) TO finance_qa_runtime").run();
+await query("CREATE POLICY finance_qa_payment_lock ON client_invoices FOR UPDATE TO finance_qa_runtime USING(org_id='walshken')").run();
+await query("CREATE POLICY finance_qa_checkouts ON client_payments FOR SELECT TO finance_qa_runtime USING(org_id='walshken')").run();
+for(const relation of ["client_manual_payments","client_manual_payment_reversals","client_finance_activity"]){
+  await query(`CREATE POLICY case_finance_fixture ON ${relation} FOR ALL TO finance_qa_runtime USING (org_id='walshken') WITH CHECK(org_id='walshken')`).run();
+}
+await query("SET ROLE finance_qa_runtime").run();
+const manualEvidence=tx=>tx.prepare(`SELECT (SELECT count(*)::int FROM client_manual_payments) AS payments,
+  (SELECT count(*)::int FROM client_manual_payment_reversals) AS reversals,(SELECT count(*)::int FROM client_finance_activity) AS notes`,[]).first();
+assert.deepEqual(await withClientDb(db,owner.id,manualEvidence),{payments:0,reversals:0,notes:0});
+assert.deepEqual(await withClientDb(db,manualClient.id,manualEvidence),{payments:3,reversals:1,notes:0});
+await assert.rejects(withClientDb(db,manualClient.id,tx=>tx.prepare(`INSERT INTO client_manual_payments
+  (id,org_id,invoice_id,customer_id,amount_minor,currency,method,reference,received_on,created_at)
+  VALUES(?,'walshken',?,?,1,'USD','Other','Applicant cannot record receipts',?,?)`,
+  [randomUUID(),usdInvoice,manualClient.id,stamp.slice(0,10),stamp]).run()),/row-level security/);
+await query("RESET ROLE").run();
+await query("SET ROLE anon").run();
+await assert.rejects(query("SELECT * FROM client_manual_payments").run(),/permission denied/);
+await query("RESET ROLE").run();
+console.log("PASS scoped case finance, verified manual receipt, exact CAD 150/200 balance, mixed currencies, auditable correction, concurrency, Stripe remainder and RLS privacy");
 process.exit(0);
