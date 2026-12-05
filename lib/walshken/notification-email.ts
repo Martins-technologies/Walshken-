@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import { all, audit, decryptSettings, encryptSettings, fail, integer, json, now, one, orgId, run, type Actor, type Db } from "./server";
-import { deliverResend, renderWalshkenEmail, resendAvailable, resendBackoff, resendSettings, staffEmailOrigin, type EmailContent, type ResendSettings } from "./resend";
+import { deliverResend, renderWalshkenEmail, resendBackoff, resendSettings, staffEmailOrigin, type EmailContent, type ResendSettings } from "./resend";
 
-export const notificationEmailEnabled = () => process.env.WALSHKEN_NOTIFICATION_EMAIL_ENABLED === "1";
+const notificationEmailEnabled = (settings?:ResendSettings|null) => process.env.WALSHKEN_NOTIFICATION_EMAIL_ENABLED === "1"
+  || (process.env.WALSHKEN_NOTIFICATION_EMAIL_ENABLED===undefined && settings?.staffNotifications==="1");
 type Preference = { enabled: number; revision: number };
 type Delivery = { id: string; employee_id: string; status: string; attempts: number; created_at: string; first_attempt_at: string | null; encrypted_payload: string | null; transport_key_hash: string | null; lease_token: string };
 type Recipient = { email: string | null; status: string; employment_status: string; enabled: number; read_at: string | null };
@@ -11,10 +12,11 @@ const maxAttempts = 6;
 const retryWindowMs = 23 * 3_600_000;
 
 export async function notificationEmailData(db: Db, actor: Actor) {
-  if (!notificationEmailEnabled()) return null;
-  const [preference, provider, deliveries] = await Promise.all([
+  if (process.env.WALSHKEN_NOTIFICATION_EMAIL_ENABLED==="0") return null;
+  const provider=await resendSettings(db).catch(()=>null);
+  if (!notificationEmailEnabled(provider)) return null;
+  const [preference, deliveries] = await Promise.all([
     one<Preference>(db, "SELECT enabled,revision FROM notification_email_preferences WHERE employee_id=? AND org_id=?", actor.id, actor.org_id),
-    resendAvailable(db),
     all(db, `SELECT o.id,COALESCE(e.state,o.status) AS status,o.attempts,o.created_at,o.sent_at,o.error_code
       FROM notification_email_outbox o LEFT JOIN walshken_email_receipts e ON e.receipt_id=o.provider_id
       WHERE o.employee_id=? AND o.org_id=? ORDER BY o.created_at DESC,o.id DESC LIMIT 20`, actor.id, actor.org_id),
@@ -23,7 +25,8 @@ export async function notificationEmailData(db: Db, actor: Actor) {
 }
 
 export async function saveNotificationEmailPreference(db: Db, actor: Actor, data: Record<string, unknown>) {
-  if (!notificationEmailEnabled()) return fail(404, "Email notification preferences are unavailable.");
+  if (!notificationEmailEnabled() && (process.env.WALSHKEN_NOTIFICATION_EMAIL_ENABLED!==undefined
+    || !notificationEmailEnabled(await resendSettings(db).catch(()=>null)))) return fail(404, "Email notification preferences are unavailable.");
   if (typeof data.enabled !== "boolean") return fail(400, "Choose whether to receive email notifications.");
   if ((data.employee != null && data.employee !== actor.id) || (data.employeeId != null && data.employeeId !== actor.id)) return fail(403, "You can change only your own notification preferences.");
   const enabled = data.enabled ? 1 : 0;
@@ -71,14 +74,15 @@ async function finish(db: Db, delivery: Delivery, status: string, error: string 
 /** Bounded worker: no network calls unless a new notification was explicitly opted into. */
 export async function processNotificationEmails(db: Db, budgetMs = 12_000) {
   const result = { enabled: notificationEmailEnabled(), provider: "disconnected", processed: 0, sent: 0, retry: 0, skipped: 0, failed: 0 };
-  if (!result.enabled || budgetMs < 1_000) return result;
+  if (budgetMs < 1_000 || process.env.WALSHKEN_NOTIFICATION_EMAIL_ENABLED==="0") return result;
   const deadline = Date.now() + Math.min(budgetMs, 20_000);
   let settings: ResendSettings|null;
   try {
     settings = await resendSettings(db);
-    if(settings)workflowPayload(settings.from, "pending@example.invalid");
+    result.enabled=notificationEmailEnabled(settings);
+    if (!result.enabled || !settings) return result;
+    workflowPayload(settings.from, "pending@example.invalid");
   } catch { result.provider = "configuration_error"; return result; }
-  if(!settings)return result;
   result.provider = "configured";
   const transportKeyHash = createHash("sha256").update(settings.apiKey).digest("hex");
 

@@ -1,4 +1,5 @@
-import { clientCaseFor, notifyCaseStaff, recordCaseEvent, staffCaseFor, type ClientCase } from "./client-cases";
+import { canAdministerCase, clientCaseFor, notifyCaseStaff, recordCaseEvent, staffCaseFor, type ClientCase } from "./client-cases";
+import { caseFileEnabled } from "./client-feature";
 import { notifyClient } from "./client-notifications";
 import { taskDataset } from "./tasks";
 import { all, canSuper, digest, fail, json, now, one, orgId, run, str, throttle, type Actor, type Db } from "./server";
@@ -29,7 +30,9 @@ async function scopeConversation(db: Db, viewer: Viewer, caseId: string, endpoin
   const caseOpen=row.communication_enabled && row.client_status!=="Closed";
   if(!endpointId){
     const available=row.assigned_employee_id && await one(db,`SELECT e.id FROM employees e WHERE e.id=? AND e.org_id=? AND ${active("e")}`,row.assigned_employee_id,org);
-    return {caseRow:row, endpoint:null, writable:caseOpen && Boolean(available)};
+    const canWrite= !caseFileEnabled() || viewer.side==="client" || row.assigned_employee_id===viewer.actor.id
+      || await canAdministerCase(db,viewer.actor,row);
+    return {caseRow:row,endpoint:null,writable:caseOpen&&Boolean(available)&&canWrite};
   }
 
   const endpoint = await one<Endpoint>(db,`SELECT r.id,r.name,r.kind,r.employee_id,r.enabled,(e.id IS NOT NULL) AS available
@@ -100,7 +103,8 @@ export async function conversationView(db:Db,viewer:Viewer,caseId:string,endpoin
       LEFT JOIN LATERAL (SELECT MIN(e.read_at) AS read_at FROM client_case_message_receipts e
         WHERE e.message_id=m.id AND e.reader_side=?) other ON m.direction=?
       LEFT JOIN client_document_versions v ON v.id=m.attachment_version_id AND v.org_id=m.org_id AND v.case_id=m.case_id
-        AND EXISTS (SELECT 1 FROM client_documents d WHERE d.id=v.document_id AND d.deleted_at IS NULL)
+        AND EXISTS (SELECT 1 FROM client_documents d WHERE d.id=v.document_id AND d.deleted_at IS NULL
+          ${caseFileEnabled()?"AND d.applicant_visible":""})
         AND NOT EXISTS (SELECT 1 FROM client_document_disposals d WHERE d.document_id=v.document_id AND d.status IN ('Approved','Disposed'))
       WHERE m.org_id=? AND m.case_id=? AND ${endpointFilter}
         AND (?::text IS NULL OR (m.created_at,m.id)<(?::text,?::text))
@@ -119,6 +123,7 @@ export async function conversationView(db:Db,viewer:Viewer,caseId:string,endpoin
 async function attachmentVersionFor(db:Db,row:ClientCase,version:string) {
   return one(db,`SELECT v.id FROM client_document_versions v JOIN client_documents d ON d.id=v.document_id AND d.org_id=v.org_id
     WHERE v.org_id=? AND v.case_id=? AND v.customer_id=? AND v.id=? AND d.deleted_at IS NULL
+      ${caseFileEnabled()?"AND d.applicant_visible":""}
       AND NOT EXISTS(SELECT 1 FROM client_document_disposals p WHERE p.document_id=d.id AND p.status IN('Approved','Disposed'))`,row.org_id,row.id,row.customer_id,version);
 }
 

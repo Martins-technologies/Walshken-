@@ -220,6 +220,24 @@
 .totals { display: grid; gap: 6px; width: min(100%, 280px); margin-inline-start: auto; }
 .totals div:last-child { padding-top: 7px; border-top: 1px solid var(--finance-line); }
 .totals div:last-child dd { font-size: .99rem; }
+.caseTotals { display: grid; gap: 8px; }
+.caseTotals dl {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  margin: 0;
+  padding: 13px 15px;
+  border: 1px solid var(--finance-line);
+  border-radius: 10px;
+  background: #f7faff;
+}
+.caseTotals dt { color: var(--finance-muted); font-size: .75rem; }
+.caseTotals dd { margin: 3px 0 0; color: var(--finance-ink); font-size: .96rem; font-weight: 700; overflow-wrap: anywhere; }
+@container (max-width: 410px) {
+  .caseTotals dl { grid-template-columns: minmax(0, 1fr); gap: 7px; }
+  .caseTotals dl div { display: flex; justify-content: space-between; gap: 10px; }
+  .caseTotals dd { margin: 0; text-align: end; }
+}
 .terms { display: grid; gap: 8px; padding: 13px 14px; background: #f8fafd; border: 1px solid var(--finance-line); border-radius: 10px; }
 .terms h3:not(:first-child) { margin-top: 8px; }
 .bodyText { white-space: pre-wrap; overflow-wrap: anywhere; }

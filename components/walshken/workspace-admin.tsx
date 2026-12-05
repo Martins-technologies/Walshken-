@@ -5,6 +5,8 @@ import {PayrollWorkspace} from "./payroll";
 import {WorkforceWorkspace} from "./workforce";
 import {StaffPerformance} from "./staff-performance";
 import {StaffTeamSettings,type StaffTeamLifecycleData} from "./staff-team-discovery";
+import {StripeIntegrationGuide} from "./stripe-integration";
+import {ReminderSchedulerSettings} from "./reminder-scheduler-settings";
 import { useState, type FormEvent } from "react";
 import { inquiryStatuses } from "@/lib/walshken/customer-status";
 import { countries, countryName, divisions, providers, roleNames, roles, type Role } from "@/lib/walshken/catalog";
@@ -113,7 +115,7 @@ function Employees({actor,data,refresh,rolesOnly,setQuery}:{actor:Viewer;data:Vi
           </Disclosure>}
           <Disclosure title="Revoke sessions"><ActionForm path="employees/revoke-sessions" fields={[]} extra={{id:row.id}} submit="Sign out on all devices" refresh={refresh}/></Disclosure>
         </>}
-        {row.email&&<><Disclosure title="Issue activation or reset code"><ActionForm path="employees/invite" fields={[]} extra={{id:row.id}} submit="Generate code" refresh={refresh}/></Disclosure>{data.readiness&&<Disclosure title="Email activation or reset code"><ActionForm path="employees/email-invite" fields={[]} extra={{id:row.id}} submit="Send access code" refresh={refresh}/></Disclosure>}</>}</>}
+        {row.email&&<><Disclosure title="Issue activation or reset code"><ActionForm path="employees/invite" fields={[]} extra={{id:row.id}} submit="Generate code" refresh={refresh}/></Disclosure>{data.employeeAccessEmail&&<Disclosure title="Email activation or reset code"><ActionForm path="employees/email-invite" fields={[]} extra={{id:row.id}} submit="Send access code" refresh={refresh}/></Disclosure>}</>}</>}
       </>}
     </Panel>}
   </>;
@@ -152,8 +154,12 @@ function Website({data,refresh}:{data:ViewData;refresh:()=>void}){
       dateColumn("created_at","Received"),column("kind","Type"),column("name","Name"),column("email","Email"),column("country","Country"),column("message","Message"),
       {key:"reference",title:"Reference",render:(row)=>row.customer_request?value(row,"id").slice(0,8).toUpperCase():null},
       {key:"status",title:"Status",render:(row)=>row.customer_request?<Status>{row.status}</Status>:null},
-    ]} actions={(row)=>row.customer_request?<button className="btn btn-outline btn-small" type="button"
-      onClick={()=>setSelectedInquiry(value(row,"id"))}>Update request</button>:null} empty="No inquiries received"/>
+    ]} actions={(row)=><>
+      {row.customer_request&&<button className="btn btn-outline btn-small" type="button"
+        onClick={()=>setSelectedInquiry(value(row,"id"))}>Update request</button>}
+      {data.canLinkWebsiteEnquiries&&row.kind==="inquiry"&&<a className="btn btn-outline btn-small"
+        href={`/staff/client-casework?enquiry=${encodeURIComponent(value(row,"id"))}`}>Open in Casework</a>}
+    </>} empty="No inquiries received"/>
       {inquiry&&<div className="nested-panel"><h3>Update request from {inquiry.name}</h3>
         <ActionForm key={selectedInquiry} path="website/inquiry" fields={[
           {name:"status",label:"Status",options:inquiryStatuses.map((status)=>[status,status] as const),value:inquiry.status,required:true},
@@ -198,19 +204,24 @@ function Integrations({data,refresh}:{data:ViewData;refresh:()=>void}){
     {data.encryptionMigrationReady&&<Panel title="Move preview access securely" note="Re-encrypts stored authenticator data inside this server so the main review project can use the same passwords and authenticator codes. No encryption key or authenticator secret is returned.">
       <Disclosure title="Complete encryption migration"><ActionForm path="integrations/migrate-encryption" fields={[{name:"password",label:"Current password",type:"password",required:true,autoComplete:"current-password"},{name:"code",label:"Fresh authenticator or saved recovery code",required:true,autoComplete:"one-time-code"}]} submit="Migrate encrypted access data" refresh={refresh}/></Disclosure>
     </Panel>}
-    <div className="integration-grid">{providers.filter(provider=>["livekit","recording-storage","payroll-calculator-review",...(data.readiness||data.meetingInviteEmail?["resend"]:[]),...(data.readiness?["malware-scanner"]:[]),...(data.clientBilling?["stripe","client-document-storage"]:[]),...(data.documentStorageEnabled?["document-storage-review"]:[])].includes(provider.id)).map((provider)=>{
+    {data.previewReminderScheduler&&<ReminderSchedulerSettings secureStorage={Boolean(data.secureStorage)}/>}
+    <div className="integration-grid">{providers.filter(provider=>["livekit","recording-storage","payroll-calculator-review",...(data.readiness||data.meetingInviteEmail||data.clientBilling?["resend"]:[]),...(data.readiness?["malware-scanner"]:[]),...(data.clientBilling?["stripe","client-document-storage"]:[]),...(data.documentStorageEnabled?["document-storage-review"]:[])].includes(provider.id)).map((provider)=>{
       const current=data.rows?.find((row)=>row.id===(provider.id==="payroll-calculator-review"?data.calculatorId:provider.id));
-      const description=provider.id==="resend"&&data.meetingInviteEmail?"Send external meeting invitations, reminders and schedule updates from a verified address. This connection also serves staff email workflows.":provider.description;
-      return <Panel key={provider.id} title={provider.name} note={description} action={<Status>{current?.source==='server'?"Server configuration":current?.enabled?"Enabled":current?"Saved":"Setup pending"}</Status>}>
+      return <Panel key={provider.id} title={provider.name} note={provider.description} action={<Status>{current?.source==='server'?"Server configuration":current?.enabled?"Enabled":current?"Saved":"Setup pending"}</Status>}>
         <div className="integration-label"><Icon name="plug" size={17}/>{provider.category}</div>
+        {provider.id==="resend"&&<>
+          <p className="form-note">Enter a sending key and an address on a domain verified in Resend. Choose Save credentials to enable a new connection. Optional email updates respect each recipient’s email preference. Scheduled email runs when the reminder scheduler calls the workspace.</p>
+          {data.clientBilling&&<p className="form-note">For delivery status, register <code>/api/client-email/resend</code> using this deployment’s URL in Resend. Select delivered, delayed, bounced, complained and failed events, then save the signing secret below. Email sending works with the sender and API key.</p>}
+        </>}
+        {provider.id==="stripe"&&data.stripeSetup&&<StripeIntegrationGuide setup={data.stripeSetup} refresh={refresh}/>}
         {provider.id==="document-storage-review"&&!current&&data.documentBucket&&<p className="form-note">Using the existing encrypted storage connection with the separate private bucket {data.documentBucket}. Dedicated document credentials can be configured here.</p>}
         {data.secureStorage&&<Disclosure title={current?"Update credentials":"Add credentials"}>
           <ActionForm path="integrations/save" fields={[
-            ...provider.fields.map(([name,label])=>field(name,label,/key|secret|token|sid/i.test(name)?"password":"text")),
-            {name:"enabled",label:"Status",options:[["0","Save disabled"],["1","Enable"]],value:current?.enabled??0,required:true},
+            ...provider.fields.map(([name,label])=>field(name,label,/key|secret|token|sid/i.test(name)?"password":"text",provider.id!=="resend"||name!=="webhookSecret")),
+            {name:"enabled",label:"Status",options:[["0","Save disabled"],["1","Enable"]],value:current?.enabled??(["stripe","resend"].includes(provider.id)?1:0),required:true},
           ]} extra={{provider:provider.id}} submit="Save credentials" refresh={refresh}/>
         </Disclosure>}
-        {Boolean(current?.enabled)&&provider.id!=='resend'&&<ActionForm path="integrations/test" fields={[]} extra={{provider:provider.id}} submit="Test saved connection" refresh={refresh}/>}
+        {Boolean(current?.enabled)&&<ActionForm path="integrations/test" fields={[]} extra={{provider:provider.id}} submit={provider.id==="resend"?"Send Resend test":"Test saved connection"} refresh={refresh}/>}
         {current?.last_test&&<p className="form-note">{current.last_test} · {dateText(current.tested_at,true)}</p>}
         {Boolean(current?.enabled)&&<Quick path="integrations/disable" data={{provider:provider.id}} refresh={refresh}>Disable</Quick>}
       </Panel>;

@@ -1,6 +1,6 @@
 import {notifyClient} from "./client-notifications";
 import {all,date,fail,id,integer,now,one,pick,run,type Db} from "./server";
-import {financeActivity,type CaseFinance,type Invoice} from "./client-finance-records";
+import {financeActivity,invoiceSettlementSql,type CaseFinance,type Invoice} from "./client-finance-records";
 
 type Plan={id:string;invoice_id:string;mode:"Partial"|"Installments"};
 type Installment={id:string;plan_id:string;position:number;due_on:string;amount_minor:number};
@@ -24,12 +24,14 @@ export async function clientPaymentSchedules(db:Db,invoices:string[],paidByInvoi
 }
 
 export async function paidOnInvoice(db:Db,invoice:Pick<Invoice,"org_id"|"id">) {
-  return await one<{amount:number;count:number}>(db,`SELECT COALESCE(SUM(amount_minor),0)::int AS amount,COUNT(*)::int AS count
-    FROM client_payments WHERE org_id=? AND invoice_id=? AND status='Paid'`,invoice.org_id,invoice.id)??{amount:0,count:0};
+  return await one<{amount:number;count:number}>(db,`SELECT ${invoiceSettlementSql()}::int AS amount,
+    (SELECT COUNT(*)::int FROM client_payments p WHERE p.org_id=i.org_id AND p.invoice_id=i.id AND p.status='Paid') AS count
+    FROM client_invoices i WHERE i.org_id=? AND i.id=?`,invoice.org_id,invoice.id)??{amount:0,count:0};
 }
 
 export async function setClientPaymentPlan(db:Db,invoice:Invoice,actorId:string,data:Record<string,unknown>) {
-  if(invoice.status!=="Open"||await one(db,`SELECT id FROM client_payments WHERE invoice_id=? AND status NOT IN ('Failed','Expired','Refunded') LIMIT 1`,invoice.id)){
+  if(invoice.status!=="Open"||(await paidOnInvoice(db,invoice)).amount>0
+    ||await one(db,"SELECT id FROM client_payments WHERE org_id=? AND invoice_id=? AND status NOT IN ('Failed','Expired','Refunded') LIMIT 1",invoice.org_id,invoice.id)){
     return fail(409,"Change a payment plan before payment has started and while there is no active checkout.");
   }
   const mode=pick(data.mode,["Full","Partial","Installments"] as const,"payment plan"),at=now();
@@ -73,7 +75,7 @@ export async function remindClientPayments(db:Db) {
   const reminders=await all<{reference:string;customer_id:string;due_on:string;dedupe:string}>(db,`
     WITH invoice_balances AS (
       SELECT i.id,i.invoice_number,i.customer_id,i.due_on,i.total_minor,
-        COALESCE((SELECT SUM(p.amount_minor) FROM client_payments p WHERE p.invoice_id=i.id AND p.org_id=i.org_id AND p.status='Paid'),0) AS paid
+        ${invoiceSettlementSql()} AS paid
       FROM client_invoices i JOIN customers c ON c.id=i.customer_id
       WHERE i.status='Open' AND c.email_verified_at IS NOT NULL AND c.suspended_at IS NULL
         AND NOT EXISTS(SELECT 1 FROM client_payments q WHERE q.invoice_id=i.id AND q.status IN ('Creating','Pending','Processing','Review'))

@@ -9,6 +9,7 @@ import {createCanvas} from "@napi-rs/canvas";
 import {PDFDocument} from "pdf-lib";
 import {maintainClientDocuments} from "../lib/walshken/client-documents.ts";
 import {documentQualityFlags} from "../lib/walshken/document-render.ts";
+import {caseDocumentChecklistSummary} from "../lib/walshken/client-documents.ts";
 
 assert.equal(process.env.NODE_ENV,"test");
 assert.equal(process.env.DATABASE_URL,undefined);
@@ -17,7 +18,7 @@ process.on("exit",()=>rmSync(sandbox,{recursive:true,force:true}));
 mkdirSync(join(sandbox,"drizzle"));
 for(const name of readdirSync(join(repo,"drizzle")).filter(file=>file.endsWith(".sql")))copyFileSync(join(repo,"drizzle",name),join(sandbox,"drizzle",name));
 writeFileSync(join(sandbox,"drizzle","00000_roles.sql"),"CREATE ROLE anon; CREATE ROLE authenticated; CREATE ROLE service_role;");
-const migrations=["20261122145905_staff_document_security.sql","20261122192455_employee_task_workflow.sql","20261125231710_staff_unit_memberships.sql","20261127090000_client_identity.sql","20261127090200_client_cases.sql","20261127090400_client_documents.sql","20261128101000_client_document_intelligence.sql","20261128105000_client_preferences_and_mfa.sql"];
+const migrations=["20261122145905_staff_document_security.sql","20261122192455_employee_task_workflow.sql","20261125231710_staff_unit_memberships.sql","20261127090000_client_identity.sql","20261127090200_client_cases.sql","20261127090400_client_documents.sql","20261128101000_client_document_intelligence.sql","20261128105000_client_preferences_and_mfa.sql","20261205090001_client_case_file.sql","20261205090100_client_case_document_workflows.sql"];
 for(const [i,name] of migrations.entries())copyFileSync(join(repo,"supabase","migrations",name),join(sandbox,"drizzle",String(100+i).padStart(4,"0")+"_"+name));
 symlinkSync(join(repo,"node_modules"),join(sandbox,"node_modules"),"dir");
 symlinkSync(join(repo,"public"),join(sandbox,"public"),"dir");
@@ -75,6 +76,7 @@ function form(file,name,info={}){
   body.set("uploadId",info.nonce??randomUUID());
   if(info.document)body.set("document",info.document);
   else{body.set("category",info.category??"Passport");body.set("description","First page");body.set("requirement",info.requirement??requirement);}
+  if(info.applicantVisible)body.set("applicantVisible","true");
   if(info.expiry)body.set("expiry",info.expiry);
   return body;
 }
@@ -190,3 +192,123 @@ assert.equal((await query("SELECT count(*)::int AS n FROM client_preview_documen
 await query("UPDATE customer_sessions SET ended_at=? WHERE id=?",stamp,owner.sessionHash).run();
 await request("list",owner,401);
 console.log("PASS client documents: scoped case access, immutable versions, quality and category checks, deduplicated expiry reminders, optional watermark, staff approvals, protected disposal and session revocation");
+
+process.env.WALSHKEN_CASE_FILE_ENABLED="1";
+const applicant=await customer("Fictional checklist applicant"),targetCase=randomUUID();
+await query(`INSERT INTO client_cases(id,org_id,customer_id,reference,title,service,country,application_type,
+  assigned_employee_id,representative_name,created_at,updated_at) VALUES(?,'walshken',?,'CASE-DOC-CHECKLIST',
+  'Checklist QA','Immigration','CA','Study permit',?,'Representative',?,?)`,targetCase,applicant.id,assigned.id,stamp,stamp).run();
+const fixtureTemplate={title:"Admission letter",instructions:"Provide the complete letter.",expectedCategory:"Higher education",dueDays:7,enabled:true};
+await request("template-save",applicant,403,{case:targetCase,body:fixtureTemplate});
+await request("template-save",assigned,403,{case:targetCase,body:fixtureTemplate});
+await request("template-save",admin,200,{case:targetCase,body:fixtureTemplate});
+await request("template-save",admin,409,{case:targetCase,body:fixtureTemplate});
+for(const [title,expectedCategory] of [["Passport","Passport"],["Proof of funds","Supporting evidence"],["Study plan","Immigration document"]]){
+  await request("template-save",admin,200,{case:targetCase,body:{...fixtureTemplate,title,expectedCategory}});
+}
+assert.deepEqual((await data("list",applicant,200,{case:targetCase})).checklist,{required:0,verified:0});
+await request("template-apply",outsider,404,{case:targetCase,body:{}});
+assert.equal((await data("template-apply",assigned,200,{case:targetCase,body:{}})).added,4);
+assert.equal((await data("template-apply",assigned,200,{case:targetCase,body:{}})).added,0);
+const checklist=await data("list",applicant,200,{case:targetCase});
+assert.equal(checklist.templates,undefined);
+assert.deepEqual(checklist.checklist,{required:4,verified:0});
+const admission=checklist.requests.find(row=>row.title==="Admission letter");
+assert.equal(admission.checklist_status,"Awaiting upload");
+assert.equal(admission.due_on,new Date(Date.now()+7*86_400_000).toISOString().slice(0,10));
+assert.deepEqual((await data("list",admin,200,{case:otherCase})).templates,[],"templates do not cross application types");
+for(const item of checklist.requests.filter(row=>row.id!==admission.id)){
+  const added=await data("upload",applicant,201,{case:targetCase,body:form(png,"checklist.png",{case:targetCase,category:item.expected_category,requirement:item.id})});
+  const version=(await data("list",assigned,200,{case:targetCase})).documents.find(doc=>doc.id===added.id).current_version_id;
+  await request("review",assigned,200,{case:targetCase,body:{document:added.id,version,decision:"Verified"}});
+}
+assert.deepEqual((await data("list",applicant,200,{case:targetCase})).checklist,{required:4,verified:3});
+
+const admissionForm={case:targetCase,category:"Higher education",requirement:admission.id};
+await request("upload",outsider,404,{case:targetCase,body:form(png,"admission.png",{...admissionForm,applicantVisible:true})});
+await request("upload",assigned,400,{case:targetCase,body:form(png,"admission.png",admissionForm)});
+const intake=await data("upload",applicant,201,{case:targetCase,body:form(png,"admission.png",admissionForm)});
+let staffRecord=(await data("list",assigned,200,{case:targetCase})).documents.find(doc=>doc.id===intake.id);
+const reviewing={document:intake.id,version:staffRecord.current_version_id};
+await request("review",assigned,200,{case:targetCase,body:{...reviewing,decision:"Under review",internalNote:"Synthetic compliance note"}});
+assert.equal((await data("list",applicant,200,{case:targetCase})).requests.find(row=>row.id===admission.id).checklist_status,"Under review");
+await request("review",assigned,400,{case:targetCase,body:{...reviewing,decision:"Rejected"}});
+await request("review",assigned,200,{case:targetCase,body:{...reviewing,decision:"Rejected",reason:"Upload all pages."}});
+const rejected=await data("list",applicant,200,{case:targetCase,document:intake.id});
+assert.equal(rejected.requests.find(row=>row.id===admission.id).checklist_status,"Rejected");
+assert.equal(rejected.documents.find(doc=>doc.id===intake.id).applicant_review_comment,"Upload all pages.");
+assert.deepEqual(rejected.reviewNotes,[]);
+assert.deepEqual(rejected.events,[]);
+assert.doesNotMatch(JSON.stringify(rejected),/Synthetic compliance note|Assigned representative/);
+
+await request("upload",assigned,201,{case:targetCase,body:form(pdfBytes,"complete-admission.pdf",{case:targetCase,document:intake.id})});
+staffRecord=(await data("list",assigned,200,{case:targetCase,document:intake.id})).documents.find(doc=>doc.id===intake.id);
+assert.equal(staffRecord.uploaded_by_name,"Assigned representative");
+assert.equal(staffRecord.version,2);
+assert.equal(staffRecord.review_stage,"Uploaded");
+const past=new Date(Date.now()-86_400_000).toISOString().slice(0,10);
+await request("review",assigned,200,{case:targetCase,body:{document:intake.id,version:staffRecord.current_version_id,decision:"Verified",expiry:past}});
+const expired=await data("list",applicant,200,{case:targetCase});
+assert.equal(expired.requests.find(row=>row.id===admission.id).checklist_status,"Expired");
+assert.deepEqual(expired.checklist,{required:4,verified:3});
+await request("review",assigned,200,{case:targetCase,body:{document:intake.id,version:staffRecord.current_version_id,decision:"Verified",expiry:""}});
+const completed=await data("list",applicant,200,{case:targetCase,document:intake.id});
+assert.deepEqual(completed.checklist,{required:4,verified:4});
+assert.deepEqual(completed.history.map(row=>row.version),[2,1]);
+const reviewed=await data("list",assigned,200,{case:targetCase,document:intake.id});
+assert.equal(reviewed.documents.find(doc=>doc.id===intake.id).reviewed_by_name,"Assigned representative");
+assert.equal(reviewed.reviewNotes[0].note,"Synthetic compliance note");
+const template=reviewed.templates.find(item=>item.title==="Admission letter");
+await request("template-save",admin,200,{case:targetCase,body:{...fixtureTemplate,template:template.id,revision:template.revision,enabled:false}});
+await request("template-save",admin,409,{case:targetCase,body:{...fixtureTemplate,template:template.id,revision:template.revision}});
+assert.ok(!(await data("list",assigned,200,{case:targetCase})).templates.some(item=>item.id===template.id));
+assert.deepEqual((await data("list",applicant,200,{case:targetCase})).checklist,{required:4,verified:4},"disabling a template does not alter existing cases");
+
+const confidential=await data("upload",assigned,201,{case:targetCase,body:form(png,"staff-only.png",{case:targetCase,requirement:"",category:"Supporting evidence"})});
+const listing=await data("list",applicant,200,{case:targetCase});
+assert.ok(!listing.documents.some(item=>item.id===confidential.id));
+await request("preview",applicant,404,{case:targetCase,document:confidential.id});
+await request("preview",null,401,{case:targetCase,document:confidential.id});
+await request("preview",stranger,404,{case:targetCase,document:intake.id});
+await request("preview",outsider,404,{case:targetCase,document:confidential.id});
+await request("preview",assigned,200,{case:targetCase,document:confidential.id});
+await request("download",admin,200,{case:targetCase,document:confidential.id});
+const privateVersion=(await data("list",assigned,200,{case:targetCase})).documents.find(item=>item.id===confidential.id).current_version_id;
+await request("review",assigned,200,{case:targetCase,body:{document:confidential.id,version:privateVersion,decision:"Verified",expiry:past}});
+await maintainClientDocuments(db,"walshken");
+const privateNotices=await query("SELECT count(*)::int AS count FROM client_notifications WHERE customer_id=? AND dedupe_key LIKE ?",applicant.id,`%${privateVersion}%`).first();
+assert.equal(privateNotices.count,0,"staff-only documents never trigger applicant upload, review or expiry notices");
+await query("UPDATE client_cases SET client_status='Closed' WHERE id=?",targetCase).run();
+await request("upload",applicant,409,{case:targetCase,body:form(png,"late.png",{case:targetCase,requirement:""})});
+await request("review",assigned,409,{case:targetCase,body:{document:intake.id,version:staffRecord.current_version_id,decision:"Verified"}});
+await request("preview",applicant,200,{case:targetCase,document:intake.id});
+
+const directTables=["client_documents","client_document_versions","client_document_events","client_preview_document_objects",
+  "client_case_document_templates","client_document_review_notes"];
+await query("CREATE ROLE case_document_rls_test").run();
+await query("GRANT SELECT ON "+directTables.join(",")+" TO case_document_rls_test").run();
+await query("GRANT SELECT ON client_cases,client_case_document_requests,client_document_disposals TO case_document_rls_test").run();
+await query(`CREATE POLICY test_document_case_owner ON client_cases TO case_document_rls_test
+  USING (customer_id=current_setting('walshken.client_customer_id',true))`).run();
+await query(`CREATE POLICY test_document_request_owner ON client_case_document_requests TO case_document_rls_test
+  USING (EXISTS (SELECT 1 FROM client_cases c WHERE c.id=case_id AND c.org_id=client_case_document_requests.org_id))`).run();
+await query(`CREATE POLICY test_document_disposal_owner ON client_document_disposals TO case_document_rls_test
+  USING (customer_id=current_setting('walshken.client_customer_id',true))`).run();
+for(const table of directTables)await query(`CREATE POLICY test_owner_rows ON ${table} TO case_document_rls_test
+  USING (${table==="client_case_document_templates"?"true":"customer_id = current_setting('walshken.client_customer_id',true)"})`).run();
+await db.transaction(async tx=>{
+  await tx.prepare("SET LOCAL ROLE case_document_rls_test").run();
+  await tx.prepare("SELECT set_config('walshken.client_customer_id', ?, true)",[applicant.id]).run();
+  for(const table of ["client_documents","client_document_versions"]){
+    const key=table==="client_documents"?"id":"document_id";
+    assert.equal((await tx.prepare(`SELECT count(*)::int AS count FROM ${table} WHERE ${key}=?`,[confidential.id]).first()).count,0);
+  }
+  for(const table of ["client_document_events","client_case_document_templates","client_document_review_notes"]){
+    assert.equal((await tx.prepare(`SELECT count(*)::int AS count FROM ${table}`).first()).count,0);
+  }
+  const bytes=await tx.prepare("SELECT count(*)::int AS count FROM client_preview_document_objects WHERE storage_key LIKE ?",[`%/${confidential.id}/%`]).first();
+  assert.equal(bytes.count,0);
+  assert.deepEqual(await caseDocumentChecklistSummary(tx,"walshken",targetCase),{required:4,verified:4});
+  assert.deepEqual(await caseDocumentChecklistSummary(tx,"walshken",otherCase),{required:0,verified:0});
+});
+console.log("PASS four-item checklist with three-verified visibility, template idempotency, applicant intake, staff replacement/upload attribution, review and expiry, private document RLS and closed-case status");

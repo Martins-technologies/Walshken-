@@ -9,7 +9,7 @@ type Audience="client"|"staff";
 type Message={id:string;direction:"Client"|"Company";display_name:string;body:string;created_at:string;viewer_read_at:string|null;recipient_read_at:string|null;version_id:string|null;filename:string|null;version:number|null;page_count:number|null;document_id:string|null;attachment_unavailable:boolean};
 type Channel={endpoint:string;name:string;kind:string;available:boolean;unread:number};
 type Thread={messages:Message[];before:string|null;unread:number;threads:Channel[];writable:boolean;endpoint:string;label:string};
-type CaseFile={id:string;current_version_id:string;filename:string;version:number;page_count:number;deleted_at:string|null;disposal_status:string|null};
+type CaseFile={id:string;current_version_id:string;filename:string;version:number;page_count:number;deleted_at:string|null;disposal_status:string|null;applicant_visible?:boolean};
 type InboxItem={case_id:string;reference:string;client_name:string;endpoint_id:string;office_name:string;latest_at:string;unread:number};
 
 export function communicationDate(stamp:string) {
@@ -148,7 +148,7 @@ function Conversation({caseId,audience,initialEndpoint=""}:{caseId:string;audien
       const params=new URLSearchParams({case:caseId});
       if(audience==="staff")params.set("scope","staff");
       const result=await communicationRequest<{documents:CaseFile[]}>("/api/client-documents/list?"+params.toString());
-      if(scopeKey.current===scope)setFiles(result.documents.filter(file=>!file.deleted_at&&!["Approved","Disposed"].includes(file.disposal_status??"")));
+      if(scopeKey.current===scope)setFiles(result.documents.filter(file=>file.applicant_visible!==false&&!file.deleted_at&&!["Approved","Disposed"].includes(file.disposal_status??"")));
     }catch(reason){if(scopeKey.current===scope){setError((reason as Error).message);setShowFiles(false);}}
     finally{setFinding(false);}
   }

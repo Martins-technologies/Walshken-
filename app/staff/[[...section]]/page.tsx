@@ -4,6 +4,7 @@ import { SignIn } from "@/components/walshken/sign-in";
 import { Workspace } from "@/components/walshken/workspace";
 import { setupAllowed } from "@/lib/walshken/auth";
 import { workspaceDatabase } from "@/lib/walshken/database";
+import { previewDatabasePaused } from "@/lib/walshken/preview-database";
 import { actorFor, cookieValue, needsStaffMfa, one } from "@/lib/walshken/server";
 import { adminNav, staffNav } from "@/lib/walshken/catalog";
 import { canOpen } from "@/lib/walshken/views";
@@ -18,6 +19,7 @@ export default async function Staff({ params }: { params: Promise<{ section?: st
   const section=parts?.[0]??"dashboard";
   const valid = [...staffNav.flatMap((group)=>group.items.map((item)=>item[0])),...adminNav.map((item)=>item[0])];
   if(!valid.includes(section as typeof valid[number])) notFound();
+  if(previewDatabasePaused()) return <SignIn ready={false} initial={false} unavailableMessage="Staff sign-in is paused until an isolated Preview database is available."/>;
   const db=workspaceDatabase();
   if(!db) return <SignIn ready={false} initial={false}/>;
   let actor;

@@ -21,18 +21,21 @@ type Invoice = {
 };
 type Payment = {
   id: string; invoice_id: string; invoice_number: string; amount_minor: number; currency: string;
-  status: "Creating" | "Pending" | "Processing" | "Paid" | "Failed" | "Expired" | "Review" | "Refunded";
+  status: "Creating" | "Pending" | "Processing" | "Paid" | "Failed" | "Expired" | "Review" | "Refunded" | "Reversed";
   provider_reference: string | null; receipt_number: string | null; created_at: string; confirmed_at: string | null; sandbox: boolean;
+  manual_method?: string; received_on?: string; reversed_at?: string | null; recorded_by?: string | null;
 };
 type Agreement = {
   id: string; agreement_id: string; case_id: string; case_reference: string; title: string; version: number;
   terms: string; undertakings: string; issuer_name: string; status: "Draft" | "Issued" | "Signed" | "Declined" | "Withdrawn";
   created_at: string; published_at: string | null; responded_at: string | null; signer_name: string | null; content_hash: string;
 };
-type FinanceActivity = { action: string; entity_id: string; summary: string; created_at: string };
+type FinanceActivity = { action: string; entity_id: string; summary: string; created_at: string; author?: string | null };
+type FinanceTotal = { currency: string; invoiced_minor: string; received_minor: string; outstanding_minor: string };
 type FinanceData = {
   invoices: Invoice[]; payments: Payment[]; agreements: Agreement[];
   checkoutMode: "sandbox" | "live" | "unconfigured"; canManage?: boolean; activity?: FinanceActivity[];
+  totals?: FinanceTotal[]; manualPaymentMethods?: string[];
 };
 type RequestResult = { message?: string; url?: string };
 type Notice = { text: string; error: boolean };
@@ -41,6 +44,8 @@ type StaffDialog =
   | { type: "invoice-form"; invoice?: Invoice }
   | { type: "agreement-form"; agreement?: Agreement }
   | { type: "invoice-view" | "payment-plan"; invoice: Invoice }
+  | { type: "manual-payment-form"; invoice: Invoice }
+  | { type: "manual-payment-reverse"; id: string; paymentId: string; label: string }
   | { type: "agreement-view"; agreement: Agreement }
   | { type: "invoice-issue" | "invoice-void" | "payment-reconcile" | "agreement-publish" | "agreement-withdraw"; id: string; label: string };
 type ClientDialog =
@@ -60,8 +65,9 @@ async function fetchFinance<T>(url: string, input?: Record<string, unknown>, sig
   return payload as T;
 }
 
-function useFinance(caseId?: string) {
-  const readEndpoint = caseId ? endpoint + "/staff?" + new URLSearchParams({ caseId }) : endpoint;
+function useFinance(caseId?: string, staff = false) {
+  const actionEndpoint = staff ? endpoint + "/staff" : endpoint;
+  const readEndpoint = caseId ? actionEndpoint + "?" + new URLSearchParams({ caseId }) : actionEndpoint;
   const [version, setVersion] = useState(0);
   const [state, setState] = useState<{ url: string; data?: FinanceData; error?: string }>();
   const [notice, setNotice] = useState<Notice>();
@@ -86,7 +92,7 @@ function useFinance(caseId?: string) {
     try {
       if (before) await before();
       const result = await fetchFinance<RequestResult>(
-        caseId ? endpoint + "/staff" : endpoint, caseId ? { ...input, caseId } : input,
+        actionEndpoint, staff ? { ...input, caseId } : input,
       );
       if (input.action === "checkout") {
         const checkout = new URL(result.url || "");
@@ -117,8 +123,27 @@ function amount(minor: number, currency: string) {
   return new Intl.NumberFormat("en", { style: "currency", currency, currencyDisplay: "code" }).format(minor / 100);
 }
 
+function totalAmount(minor: string, currency: string) {
+  const value = BigInt(minor);
+  const scale = BigInt(100);
+  const format = new Intl.NumberFormat("en", { style: "currency", currency, currencyDisplay: "code" });
+  return format.formatToParts(value / scale).map(part =>
+    part.type === "fraction" ? (value % scale).toString().padStart(2, "0") : part.value).join("");
+}
+
+function CaseFinanceTotals({ totals }: { totals: FinanceTotal[] }) {
+  if (!totals.length) return null;
+  return <section className={styles.caseTotals} aria-label="Case balances by currency">
+    {totals.map(total => <dl key={total.currency} aria-label={total.currency}>
+      <div><dt>Invoiced</dt><dd>{totalAmount(total.invoiced_minor, total.currency)}</dd></div>
+      <div><dt>Received</dt><dd>{totalAmount(total.received_minor, total.currency)}</dd></div>
+      <div><dt>Outstanding</dt><dd>{totalAmount(total.outstanding_minor, total.currency)}</dd></div>
+    </dl>)}
+  </section>;
+}
+
 function Status({ value }: { value: string }) {
-  const tone = /^(Paid|Signed)$/.test(value) ? "good" : /^(Failed|Void|Declined|Withdrawn|Review)$/.test(value) ? "risk"
+  const tone = /^(Paid|Recorded|Signed)$/.test(value) ? "good" : /^(Failed|Void|Declined|Withdrawn|Review|Reversed)$/.test(value) ? "risk"
     : /^(Open|Issued|Creating|Pending|Processing|Partially paid)$/.test(value) ? "wait" : "neutral";
   const name = ({ Open: "Payment due", Issued: "Awaiting signature", Creating: "Starting checkout", Review: "Under review" } as Record<string, string>)[value] || value;
   return <span className={styles.status} data-tone={tone}>{name}</span>;
@@ -206,7 +231,7 @@ function InvoiceBreakdown({ invoice, client = false }: { invoice: Invoice; clien
       <div><dt>Subtotal</dt><dd>{amount(invoice.subtotal_minor, invoice.currency)}</dd></div>
       <div><dt>Tax</dt><dd>{amount(invoice.tax_minor, invoice.currency)}</dd></div>
       <div><dt>Total invoice</dt><dd>{amount(invoice.total_minor, invoice.currency)}</dd></div>
-      {invoice.paid_minor > 0 && <div><dt>Verified payments</dt><dd>{amount(invoice.paid_minor, invoice.currency)}</dd></div>}
+      {invoice.paid_minor > 0 && <div><dt>Payments received</dt><dd>{amount(invoice.paid_minor, invoice.currency)}</dd></div>}
       {invoice.status !== "Draft" && <div><dt>Outstanding</dt><dd>{amount(invoice.balance_minor, invoice.currency)}</dd></div>}
     </dl>
     {invoice.payment_plan.mode === "Partial" && <p className={styles.paymentNote}>This invoice accepts full or partial payments.</p>}
@@ -240,27 +265,33 @@ function InvoiceList({ invoices, empty, select, actions }: {
   </ul>;
 }
 
-function PaymentHistory({ payments, caseId, refresh, reconcile }: {
-  payments: Payment[]; caseId?: string; refresh: () => void; reconcile?: (payment: Payment) => void;
+function PaymentHistory({ payments, caseId, refresh, reconcile, reverse }: {
+  payments: Payment[]; caseId?: string; refresh: () => void; reconcile?: (payment: Payment) => void; reverse?: (payment: Payment) => void;
 }) {
   const client = !caseId;
   return <Frame label="Payment history" count={payments.length} action={payments.some(payment => /^(Creating|Pending|Processing)$/.test(payment.status)) &&
     <button type="button" className={styles.link} onClick={refresh}><RefreshCw size={15}/>Refresh status</button>}
-    description={client ? "Review transactions and download receipts for verified payments." : undefined}>
-    {!payments.length ? <Empty title="No payment activity" body="Records from secure checkout will appear here."/> :
+    description={client ? "Review your transactions and download payment receipts." : undefined}>
+    {!payments.length ? <Empty title="No payment activity" body="Payments linked to these invoices will appear here."/> :
       <ul className={styles.records} aria-label="Payments">
         {payments.map(payment => <li className={styles.record} key={payment.id}>
           <span className={styles.tile}><CreditCard size={18} aria-hidden="true"/></span>
           <div className={styles.recordPrimary}>
             <strong>{payment.invoice_number}</strong>
-            <p>{dateText(payment.confirmed_at || payment.created_at, true)}{payment.sandbox ? " · Test transaction" : ""}</p>
+            <p>{payment.manual_method ? `Manually recorded · ${payment.manual_method} · ${dateText(payment.received_on || payment.created_at)}`
+              : `Card via Stripe · ${dateText(payment.confirmed_at || payment.created_at, true)}`}{payment.sandbox ? " · Test transaction" : ""}</p>
             {payment.provider_reference && <small className={styles.reference}>Reference {payment.provider_reference}</small>}
+            {payment.recorded_by && <small className={styles.reference}>Recorded by {payment.recorded_by}</small>}
+            {payment.reversed_at && <small className={styles.reference}>Reversed {dateText(payment.reversed_at, true)}</small>}
             {client && payment.status === "Failed" && <small className={styles.paymentFailure}>The payment was unsuccessful. Check the invoice for available payment options.</small>}
             {client && payment.status === "Expired" && <small className={styles.paymentFailure}>The checkout link expired. Open the invoice to start again.</small>}
           </div>
-          <div className={styles.recordAmount}><strong>{amount(payment.amount_minor, payment.currency)}</strong><Status value={payment.status}/></div>
-          {payment.status === "Paid" && payment.receipt_number && <div className={styles.rowActions}>
-            <PdfLink kind="receipt" id={payment.id} caseId={caseId}/>
+          <div className={styles.recordAmount}><strong>{amount(payment.amount_minor, payment.currency)}</strong>
+            <Status value={payment.manual_method && payment.status === "Paid" ? "Recorded" : payment.status}/></div>
+          {["Paid", "Reversed"].includes(payment.status) && payment.receipt_number && <div className={styles.rowActions}>
+            <PdfLink kind="receipt" id={payment.id} caseId={caseId} text={payment.reversed_at ? "Download corrected receipt" : undefined}/>
+            {payment.status === "Paid" && payment.manual_method && reverse && <button type="button" className={styles.danger}
+              onClick={() => reverse(payment)}>Reverse entry</button>}
           </div>}
           {payment.status === "Review" && reconcile && <div className={styles.rowActions}>
             <button type="button" className="btn btn-outline btn-small" onClick={() => reconcile(payment)}>Verify Stripe refund</button>
@@ -454,8 +485,8 @@ function ClientAgreementList({ agreements, open }: { agreements: Agreement[]; op
   </ul>;
 }
 
-export function ClientFinance({ section, masked = false }: { section: "payments" | "agreements"; masked?: boolean }) {
-  const finance = useFinance();
+export function ClientFinance({ section, masked = false, caseId }: { section: "payments" | "agreements"; masked?: boolean; caseId?: string }) {
+  const finance = useFinance(caseId);
   const { data, error, notice, pending, mutate, refresh, clearNotice } = finance;
   const [dialog, setDialog] = useState<ClientDialog>();
   const [checkout, setCheckout] = useState<string>();
@@ -493,7 +524,7 @@ export function ClientFinance({ section, masked = false }: { section: "payments"
           : "Checkout was closed. Your invoice and payment status are shown below."}</span>
         <button type="button" className={styles.link} onClick={refresh}><RefreshCw size={15}/>Refresh status</button>
       </div>}
-      <BalanceOverview data={data}/>
+      {caseId && data.totals?.length ? <CaseFinanceTotals totals={data.totals}/> : <BalanceOverview data={data}/>}
       {invoicesDue > 0 && !paymentAllowed && <p className={styles.paymentNote}><LockKeyhole size={17} aria-hidden="true"/> Online checkout is unavailable. Contact your assigned representative about these invoices.</p>}
       <Frame label="Invoices" count={data.invoices.length} description="Review charges, payment schedules and due dates.">
         <InvoiceList invoices={data.invoices} empty="Invoices from Walshken will appear here." select={openInvoice}
@@ -535,6 +566,45 @@ function toMinor(raw: string) {
   if (!/^\d{1,9}(?:\.\d{1,2})?$/.test(raw)) return null;
   const [whole, fractions = ""] = raw.split(".");
   return Number(whole) * 100 + Number(fractions.padEnd(2, "0"));
+}
+
+function ManualPaymentForm({ invoice, methods, pending, save }: {
+  invoice: Invoice; methods: string[]; pending: boolean; save: (input: Record<string, unknown>) => Promise<void>;
+}) {
+  const entry = useRef<string | null>(null);
+  const [error,setError] = useState("");
+  return <form className={styles.form} onSubmit={event => {
+    event.preventDefault();
+    const fields = new FormData(event.currentTarget);
+    const minor = toMinor(String(fields.get("amount") ?? ""));
+    if (minor === null || minor < 1 || minor > invoice.balance_minor) {
+      setError("Enter a positive amount within the outstanding balance.");
+      return;
+    }
+    setError("");
+    entry.current ??= crypto.randomUUID();
+    void save({ action: "manual-payment-record", id: invoice.id, entry: entry.current, amountMinor: minor,
+      receivedOn: fields.get("receivedOn"), method: fields.get("method"), reference: fields.get("reference"),
+      notes: fields.get("notes"), confirmed: fields.get("confirmed") === "on" });
+  }}>
+    <p>{invoice.invoice_number} · Outstanding {amount(invoice.balance_minor, invoice.currency)}</p>
+    <div className={styles.fields}>
+      <label>Amount received ({invoice.currency})<input name="amount" type="number" inputMode="decimal" step=".01" min=".01"
+        max={(invoice.balance_minor / 100).toFixed(2)} required/></label>
+      <label>Date received<input type="date" name="receivedOn" required/></label>
+      <label>Payment method<select name="method" required defaultValue="">
+        <option value="" disabled>Choose a method</option>{methods.map(method => <option key={method}>{method}</option>)}
+      </select></label>
+      <label>Payment reference<input name="reference" maxLength={100} required/></label>
+    </div>
+    <label>Internal notes<textarea name="notes" rows={3} maxLength={500}/></label>
+    <label className={styles.checkField}><input type="checkbox" name="confirmed" required/>
+      I verified that Walshken received these funds and the reference matches our records.
+    </label>
+    {error && <p className={styles.paymentFailure} role="alert">{error}</p>}
+    <div className={styles.actionBar}><button type="submit" className="btn btn-blue" disabled={pending}>
+      {pending ? "Recording…" : "Record received payment"}</button></div>
+  </form>;
 }
 
 function InvoiceForm({ invoice, pending, save }: {
@@ -679,12 +749,13 @@ const decisions = {
   "invoice-issue": { title: "Issue invoice", description: "The client can review the invoice and will receive a portal notification.", reason: false, destructive: false },
   "invoice-void": { title: "Void invoice", description: "Record why this invoice should no longer be collected.", reason: true, destructive: true },
   "payment-reconcile": { title: "Verify Stripe refund", description: "After fully refunding the reviewed charge in Stripe, verify the refund here to resolve the payment review.", reason: false, destructive: false },
+  "manual-payment-reverse": { title: "Reverse payment entry", description: "Reverse this recorded payment and restore the amount to the invoice balance. The original entry remains in the payment history.", reason: true, destructive: true },
   "agreement-publish": { title: "Publish agreement", description: "This version will be made available to the client for their decision.", reason: false, destructive: false },
   "agreement-withdraw": { title: "Withdraw agreement", description: "Record why this version should no longer accept a response.", reason: true, destructive: true },
 } as const;
 
 export function StaffClientFinance({ caseId }: { caseId: string }) {
-  const { data, error, notice, pending, mutate, refresh, clearNotice } = useFinance(caseId);
+  const { data, error, notice, pending, mutate, refresh, clearNotice } = useFinance(caseId, true);
   const [view, setView] = useState<"invoices" | "agreements">("invoices");
   const [dialog, setDialog] = useState<StaffDialog>();
   const open = (value: StaffDialog) => { clearNotice(); setDialog(value); };
@@ -708,6 +779,7 @@ export function StaffClientFinance({ caseId }: { caseId: string }) {
       <button type="button" aria-pressed={view === "agreements"} onClick={() => setView("agreements")}><FileCheck2 size={16}/>Agreements</button>
     </nav>
     {view === "invoices" ? <>
+      {data.totals && <CaseFinanceTotals totals={data.totals}/>}
       {data.checkoutMode === "unconfigured" && data.canManage && <p className={styles.paymentNote}>
         <LockKeyhole size={17} aria-hidden="true"/> Configure Stripe in Admin Integrations to activate online checkout.
       </p>}
@@ -725,10 +797,14 @@ export function StaffClientFinance({ caseId }: { caseId: string }) {
               <button type="button" className={styles.danger}
                 onClick={() => open({ type: "invoice-void", id: invoice.id, label: invoice.invoice_number || "Draft invoice" })}>Void</button>
             </>}
+            {data.manualPaymentMethods?.length && data.canManage && invoice.status === "Open" && invoice.balance_minor > 0 && !invoice.active_payment && !invoice.payment_blocked &&
+              <button type="button" className="btn btn-outline btn-small" onClick={() => open({ type: "manual-payment-form", invoice })}>Record payment</button>}
           </>}/>
       </Frame>
       <PaymentHistory payments={data.payments} caseId={caseId} refresh={refresh} reconcile={data.canManage
-        ? payment => open({ type: "payment-reconcile", id: payment.id, label: payment.invoice_number }) : undefined}/>
+        ? payment => open({ type: "payment-reconcile", id: payment.id, label: payment.invoice_number }) : undefined}
+        reverse={data.canManage && data.manualPaymentMethods?.length ? payment => open({ type: "manual-payment-reverse",
+          id: payment.invoice_id, paymentId: payment.id, label: payment.invoice_number }) : undefined}/>
     </> : <Frame label="Case agreements" count={data.agreements.length} action={data.canManage ? <button type="button" className="btn btn-blue btn-small" onClick={() => open({ type: "agreement-form" })}><Plus size={16}/>New agreement</button> : undefined}>
       <AgreementList agreements={data.agreements} select={agreement => open({ type: "agreement-view", agreement })}
         actions={agreement => {
@@ -746,7 +822,7 @@ export function StaffClientFinance({ caseId }: { caseId: string }) {
         <li key={entry.entity_id + entry.created_at + index} className={styles.record}>
           <span className={styles.tile}><FileCheck2 size={17} aria-hidden="true"/></span>
           <div className={styles.recordPrimary}><strong>{entry.action}</strong><p>{entry.summary}</p></div>
-          <small>{dateText(entry.created_at, true)}</small>
+          <small>{entry.author ? entry.author + " · " : ""}{dateText(entry.created_at, true)}</small>
         </li>)}
       </ul>
     </Frame>}
@@ -754,6 +830,7 @@ export function StaffClientFinance({ caseId }: { caseId: string }) {
       decision?.title ?? (dialog.type === "invoice-form" ? dialog.invoice ? "Edit invoice draft" : "Create invoice"
         : dialog.type === "agreement-form" ? dialog.agreement ? "Draft a new version" : "Create agreement"
         : dialog.type === "payment-plan" ? "Payment arrangement"
+        : dialog.type === "manual-payment-form" ? "Record received payment"
         : dialog.type === "invoice-view" ? dialog.invoice.invoice_number || "Invoice details"
         : dialog.type === "agreement-view" ? dialog.agreement.title : "Confirm action")
     }>
@@ -762,13 +839,15 @@ export function StaffClientFinance({ caseId }: { caseId: string }) {
       {dialog.type === "agreement-form" && <AgreementForm agreement={dialog.agreement} pending={pending} save={save}/>}
       {dialog.type === "invoice-view" && <InvoiceBreakdown invoice={dialog.invoice}/>}
       {dialog.type === "payment-plan" && <PaymentPlanForm invoice={dialog.invoice} pending={pending} save={save}/>}
+      {dialog.type === "manual-payment-form" && data.manualPaymentMethods && <ManualPaymentForm invoice={dialog.invoice} methods={data.manualPaymentMethods} pending={pending} save={save}/>}
       {dialog.type === "agreement-view" && <AgreementTerms agreement={dialog.agreement}/>}
       {decision && "id" in dialog && <form method="post" className={styles.form} onSubmit={event => {
         event.preventDefault();
-        void save({ action: dialog.type, id: dialog.id, reason: new FormData(event.currentTarget).get("reason") });
+        void save({ action: dialog.type, id: dialog.id, reason: new FormData(event.currentTarget).get("reason"),
+          ...(dialog.type === "manual-payment-reverse" ? { paymentId: dialog.paymentId } : {}) });
       }}>
         <p><strong>{dialog.label}</strong> · {decision.description}</p>
-        {decision.reason && <label>Reason<textarea rows={3} name="reason" maxLength={500} required/></label>}
+        {decision.reason && <label>{dialog.type === "manual-payment-reverse" ? "Internal reason for correction" : "Reason"}<textarea rows={3} name="reason" maxLength={500} required/></label>}
         <div className={styles.actionBar}>
           <button className={decision.destructive ? "btn btn-danger" : "btn btn-blue"} disabled={pending}>{pending ? "Saving…" : decision.title}</button>
           <button type="button" className="btn btn-outline" onClick={close} disabled={pending}>Cancel</button>

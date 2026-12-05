@@ -1,6 +1,7 @@
-import { requireClientCases, staffCaseAction, staffCaseView } from "@/lib/walshken/client-cases";
+import { requireClientCases, staffCaseAction, staffCaseInquiryView, staffCaseView } from "@/lib/walshken/client-cases";
 import { staffClientPrivacyAction, staffClientPrivacyView } from "@/lib/walshken/client-case-privacy";
-import { checkOrigin, currentActor, database, fail, handleError, json, needsStaffMfa, payload, requireStaff, str } from "@/lib/walshken/server";
+import { caseFileEnabled } from "@/lib/walshken/client-feature";
+import { checkOrigin, currentActor, database, fail, handleError, integer, json, needsStaffMfa, payload, requireStaff, str } from "@/lib/walshken/server";
 
 export const runtime="nodejs";
 async function staff(request:Request){
@@ -15,7 +16,15 @@ export async function GET(request:Request) {
   try {
     const {db,actor}=await staff(request),params=new URL(request.url).searchParams;
     if(params.get("view")==="privacy")return json(await staffClientPrivacyView(db,actor));
-    return json(await staffCaseView(db,actor,str(params.get("case"),"case",80,false),str(params.get("q"),"search",100,false)));
+    if(params.get("view")==="enquiries")return json(await staffCaseInquiryView(db,actor,
+      str(params.get("q"),"enquiry search",100,false),integer(params.get("page")??"0","enquiry page",0,1000),
+      str(params.get("inquiry"),"website enquiry",80,false)));
+    const page = {
+      cases: integer(params.get("casesPage") ?? "0", "case register page", 0, 1000),
+      registrations: integer(params.get("registrationsPage") ?? "0", "applicant register page", 0, 1000),
+    };
+    const cases = await staffCaseView(db,actor,str(params.get("case"),"case",80,false),str(params.get("q"),"search",100,false),page);
+    return json({...cases,caseFileEnabled:caseFileEnabled()});
   }catch(error){return handleError(error);}
 }
 export async function POST(request:Request) {

@@ -1,5 +1,5 @@
-import {staffCaseFor} from "@/lib/walshken/client-cases";
-import {clientPortalEnabled} from "@/lib/walshken/client-feature";
+import {canAdministerCase,staffCaseFor} from "@/lib/walshken/client-cases";
+import {caseFileEnabled,clientPortalEnabled} from "@/lib/walshken/client-feature";
 import {financeDownload,financeView,staffFinanceAction} from "@/lib/walshken/client-finance";
 import {checkOrigin,currentActor,database,fail,handleError,json,needsStaffMfa,payload,requireStaff,str,throttle} from "@/lib/walshken/server";
 
@@ -18,9 +18,11 @@ export async function GET(request:Request) {
   try{
     const {db,actor}=await access(request),params=new URL(request.url).searchParams;
     await throttle(db,"staff-client-finance-view:"+actor.id,75,60_000);
-    const c=await staffCaseFor(db,actor,str(params.get("caseId"),"case",80));
+    const c=await staffCaseFor(db,actor,str(params.get("caseId"),"case",80),false,"finance");
     const scope={orgId:c.org_id,customerId:c.customer_id,caseId:c.id};
-    return params.has("kind")?await financeDownload(db,scope,params,actor):json(await financeView(db,scope,actor));
+    if(params.has("kind"))return await financeDownload(db,scope,params,actor);
+    const view=await financeView(db,scope,actor);
+    return json({...view,canManage:view.canManage&&(!caseFileEnabled()||await canAdministerCase(db,actor,c))});
   }catch(error){return handleError(error);}
 }
 

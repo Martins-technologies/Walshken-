@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { processNotificationEmails } from '../lib/walshken/notification-email.ts';
+import { resendPortalOrigin } from '../lib/walshken/resend-settings.ts';
 import { encryptSettings, notify } from '../lib/walshken/server.ts';
 import { POST as receiveResend } from '../app/api/email/resend/route.ts';
 
@@ -120,6 +121,23 @@ export async function verifyNotificationEmail({db,request,admin,staff,adminId,st
   // A lost worker may leave a lease; retries retain the first payload and key.
   const abandoned=await insert();responses=['timeout'];await processNotificationEmails(db);const lost=sends.at(-1);await sql("UPDATE notification_email_outbox SET status='Processing',lease_token='abandoned',lease_until='2000-01-01T00:00:00.000Z' WHERE id=?",abandoned).run();await processNotificationEmails(db);assert.equal((await current(abandoned)).status,'Sent');assert.deepEqual(sends.at(-1),lost);
   const disabled=await insert();delete process.env.WALSHKEN_NOTIFICATION_EMAIL_ENABLED;const beforeFlag=sends.length;await processNotificationEmails(db);assert.equal(sends.length,beforeFlag);assert.equal((await current(disabled)).status,'Pending');
-  console.log('PASS expired lease recovery, durable receipts and deployment flag enforcement; all provider calls were mocked');
+  await request('integrations/save',200,admin,{provider:'resend',apiKey:key,from:'verified@walshken.test',enabled:'1'});
+  assert.equal((await prefs()).enabled,true,'Saving the shared sender must preserve recipient preference');
+  assert.equal((await prefs()).providerConfigured,true);
+  process.env.WALSHKEN_NOTIFICATION_EMAIL_ENABLED='0';
+  assert.equal((await processNotificationEmails(db)).processed,0,'The explicit deployment opt-out takes precedence over credentials');
+  assert.equal((await current(disabled)).status,'Pending');
+  delete process.env.WALSHKEN_NOTIFICATION_EMAIL_ENABLED;
+  await processNotificationEmails(db);
+  assert.equal((await current(disabled)).status,'Sent','Saving Resend in Integrations activates the staff queue with no deployment flag');
+  process.env.VERCEL_ENV='preview';
+  process.env.VERCEL_BRANCH_URL='walshken-git-codex-walshken-client-portal-martins-technologies.vercel.app';
+  try {
+   for (const audience of ['staff','client']) assert.equal(resendPortalOrigin(audience),'https://'+process.env.VERCEL_BRANCH_URL);
+  } finally {
+   delete process.env.VERCEL_ENV;
+   delete process.env.VERCEL_BRANCH_URL;
+  }
+  console.log('PASS expired lease recovery, durable receipts, saved provider activation, explicit deployment opt-out and Preview links; all provider calls were mocked');
  } finally { globalThis.fetch=originalFetch; delete process.env.WALSHKEN_RESEND_WEBHOOK_SECRET; }
 }

@@ -1,17 +1,20 @@
 import { createHash } from "node:crypto";
-import { assertClientCaseUnheld, clientCaseFor, notifyCaseStaff, staffCaseFor } from "./client-cases";
-import { withClientDb } from "./client-feature";
+import { assertCaseFileOpen, assertClientCaseUnheld, clientCaseFor, notifyCaseStaff, staffCaseFor } from "./client-cases";
+import { caseFileEnabled, withClientDb } from "./client-feature";
 import { notifyClient } from "./client-notifications";
 import { documentQualityFlags, inspectDocument,renderDocumentPage } from "./document-render";
 import { scanBytes } from "./staff-delivery";
 import { all, audit, date, fail, id, integer, json, now, one, pick, run, str, throttle, type Actor, type Db } from "./server";
 import { clientDocumentBackend, cleanupPendingClientObjects, readClientObject, removeClientObject, storeClientObject, type ClientStorageBackend } from "./client-document-storage";
 import { clientDocumentCategories, clientDocumentMaxSize, clientDocumentMimes, type ClientDocumentRow } from "./client-document-types";
+import { caseDocumentChecklistSummary, caseDocumentTemplates, changeCaseDocumentTemplate, upgradedDocumentChecklist } from "./client-document-workflow";
 import { clientWatermarkOverlay, clientWatermarkPolicy, clientWatermarkSample, parseClientWatermark } from "./client-document-watermark";
+
+export { caseDocumentChecklistSummary } from "./client-document-workflow";
 
 type Viewer = {kind:"client";id:string;session:string}|{kind:"staff";id:string;session:string;actor:Actor};
 type Case = NonNullable<Awaited<ReturnType<typeof clientCaseFor>>>;
-type Document = {id:string;org_id:string;case_id:string;customer_id:string;request_id:string|null;category:string;description:string;review_status:string;deleted_at:string|null};
+type Document = {id:string;org_id:string;case_id:string;customer_id:string;request_id:string|null;category:string;description:string;review_status:string;deleted_at:string|null;applicant_visible?:boolean};
 type Version = {id:string;version:number;document_id:string;filename:string;mime:string;byte_size:number;sha256:string;page_count:number;storage_key:string;storage_backend:ClientStorageBackend;retain_until:string};
 type Policy = {revision:number;retain_days:number;client_download:boolean;policy_basis:string};
 type Disposal = {id:string;org_id:string;case_id:string;customer_id:string;document_id:string;requested_by_staff:string|null;status:string};
@@ -23,6 +26,7 @@ const accountScope=async(db:Db,viewer:Viewer,caseId:string,lock=false):Promise<C
   return row??fail(404,"The case is unavailable.");
 };
 const scoped=<T>(db:Db,viewer:Viewer,work:(tx:Db)=>Promise<T>)=>viewer.kind==="client"?withClientDb(db,viewer.id,work):work(db);
+const documentWrite=<T>(db:Db,viewer:Viewer,work:(tx:Db)=>Promise<T>)=>viewer.kind==="client"?withClientDb(db,viewer.id,work):db.transaction(work);
 const docFilter=[ "d.id=?","d.case_id=?","d.org_id=?","d.customer_id=?" ].join(" AND ");
 const caseArgs=(row:Case)=>[row.id,row.org_id,row.customer_id] as const;
 const notice=(title:string,body:string,key:string)=>({type:"document" as const,title,body,href:"/customer/documents",dedupeKey:key});
@@ -36,8 +40,9 @@ function documentExpiry(value:unknown,label="document expiry date") {
 async function policy(db:Db,org:string):Promise<Policy|null> {
   return one<Policy>(db,"SELECT revision,retain_days,client_download,policy_basis FROM client_document_policies WHERE org_id=? ORDER BY revision DESC LIMIT 1",org);
 }
-async function document(db:Db,row:Case,documentId:string) {
-  const item=await one<Document>(db,`SELECT * FROM client_documents d WHERE ${docFilter}`,documentId,...caseArgs(row));
+async function document(db:Db,row:Case,documentId:string,client=false) {
+  const item=await one<Document>(db,`SELECT * FROM client_documents d WHERE ${docFilter}
+    ${caseFileEnabled()&&client?"AND d.applicant_visible":""}`,documentId,...caseArgs(row));
   if(!item)return fail(404,"The document is unavailable.");
   return item;
 }
@@ -50,17 +55,34 @@ async function event(db:Db,viewer:Viewer,item:Document,action:string,detail="",v
 export async function listClientDocuments(db:Db,viewer:Viewer,caseId:string,target?:string) {
   const row=await accountScope(db,viewer,caseId),configuration=await policy(db,row.org_id);
   const canConfigure=viewer.kind==="staff"&&viewer.actor.role==="super_admin";
+  const upgraded=caseFileEnabled();
   const docs=await all<ClientDocumentRow>(db,`SELECT d.id,d.category,d.description,d.request_id,d.review_status,d.created_at,d.deleted_at,
     v.id AS current_version_id,v.version,v.filename,v.page_count,v.byte_size,v.scan_status,v.submitted_at,v.retain_until,
     v.quality_flags,v.submitted_expiry_on::text AS submitted_expiry_on,
     (CASE WHEN d.verified_expiry_version=v.version THEN d.verified_expiry_on END)::text AS verified_expiry_on,
     h.id AS hold_id,p.id AS disposal_id,p.status AS disposal_status
+    ${upgraded?`,d.applicant_visible,d.applicant_review_comment,
+      CASE WHEN d.verified_expiry_version=v.version AND d.verified_expiry_on<CURRENT_DATE AND d.review_status='Accepted' THEN 'Expired'
+        ELSE COALESCE(d.review_stage, CASE d.review_status WHEN 'Accepted' THEN 'Verified'
+          WHEN 'Replacement requested' THEN 'Replacement requested' ELSE 'Uploaded' END) END AS review_stage`:""}
+    ${upgraded&&viewer.kind==="staff"?",uploader.name AS uploaded_by_name,reviewer.name AS reviewed_by_name,review.occurred_at AS reviewed_at":""}
     FROM client_documents d JOIN LATERAL (
       SELECT * FROM client_document_versions WHERE document_id=d.id ORDER BY version DESC LIMIT 1
     ) v ON true LEFT JOIN client_document_holds h ON h.document_id=d.id AND h.released_at IS NULL
     LEFT JOIN LATERAL (SELECT id,status FROM client_document_disposals WHERE document_id=d.id ORDER BY requested_at DESC,id DESC LIMIT 1) p ON true
-    WHERE d.case_id=? AND d.org_id=? AND d.customer_id=? ORDER BY d.created_at DESC,d.id LIMIT 200`,...caseArgs(row));
-  const requests=await all(db,`SELECT q.id,q.title,q.instructions,q.due_on::text AS due_on,q.status,q.expected_category,
+    ${upgraded&&viewer.kind==="staff"?`
+      LEFT JOIN LATERAL (SELECT staff_id FROM client_document_events
+        WHERE document_id=d.id AND version_id=v.id AND org_id=d.org_id AND action IN ('Uploaded','Replaced')
+        ORDER BY occurred_at DESC,id DESC LIMIT 1) upload ON true
+      LEFT JOIN employees uploader ON uploader.id=upload.staff_id AND uploader.org_id=d.org_id
+      LEFT JOIN LATERAL (SELECT staff_id,occurred_at FROM client_document_events
+        WHERE document_id=d.id AND version_id=v.id AND org_id=d.org_id AND action='Reviewed'
+        ORDER BY occurred_at DESC,id DESC LIMIT 1) review ON true
+      LEFT JOIN employees reviewer ON reviewer.id=review.staff_id AND reviewer.org_id=d.org_id
+    `:""}
+    WHERE d.case_id=? AND d.org_id=? AND d.customer_id=? ${upgraded&&viewer.kind==="client"?"AND d.applicant_visible":""}
+    ORDER BY d.created_at DESC,d.id LIMIT 200`,...caseArgs(row));
+  const requests=upgraded?await upgradedDocumentChecklist(db,row.org_id,row.id):await all(db,`SELECT q.id,q.title,q.instructions,q.due_on::text AS due_on,q.status,q.expected_category,
     q.status IN ('Open','Replacement requested') OR NOT EXISTS(
       SELECT 1 FROM client_documents d WHERE d.request_id=q.id AND d.case_id=q.case_id AND d.org_id=q.org_id
         AND (q.expected_category IS NULL OR d.category=q.expected_category)
@@ -68,15 +90,25 @@ export async function listClientDocuments(db:Db,viewer:Viewer,caseId:string,targ
     ) AS needs_submission
     FROM client_case_document_requests q WHERE q.case_id=? AND q.org_id=? AND q.status<>'Cancelled'
     ORDER BY q.due_on NULLS LAST,q.created_at DESC LIMIT 200`,row.id,row.org_id);
-  const item=target?await document(db,row,target):null;
+  const item=target?await document(db,row,target,viewer.kind==="client"):null;
   const history=item?await all(db,`SELECT id,version,filename,page_count,byte_size,scan_status,submitted_at,retain_until,
     quality_flags,submitted_expiry_on::text AS submitted_expiry_on FROM client_document_versions
     WHERE document_id=? AND org_id=? ORDER BY version DESC`,item.id,row.org_id):[];
-  const events=item&&viewer.kind==="staff"?await all(db,`SELECT id,version_id,action,detail,occurred_at,CASE WHEN staff_id IS NULL THEN 'Client' ELSE 'Staff' END AS actor_kind
-    FROM client_document_events WHERE document_id=? AND org_id=? ORDER BY occurred_at DESC,id DESC LIMIT 100`,item.id,row.org_id):[];
+  const events=item&&viewer.kind==="staff"?await all(db,`SELECT event.id,event.version_id,event.action,event.detail,event.occurred_at,
+    CASE WHEN event.staff_id IS NULL THEN 'Client' ELSE 'Staff' END AS actor_kind,author.name AS actor_name
+    FROM client_document_events event LEFT JOIN employees author ON author.id=event.staff_id AND author.org_id=event.org_id
+    WHERE event.document_id=? AND event.org_id=? ORDER BY event.occurred_at DESC,event.id DESC LIMIT 100`,item.id,row.org_id):[];
+  const reviewNotes=upgraded&&item&&viewer.kind==="staff"?await all(db,`SELECT note.id,note.document_version,note.note,
+    TO_CHAR(note.created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS created_at,
+    author.name AS employee_name FROM client_document_review_notes note
+    JOIN employees author ON author.id=note.employee_id AND author.org_id=note.org_id
+    WHERE note.document_id=? AND note.org_id=? ORDER BY note.created_at DESC,note.id DESC LIMIT 100`,item.id,row.org_id):[];
+  const caseOpen=!upgraded||(row.client_status!=="Closed"&&row.internal_status!=="Closed");
   return json({documents:viewer.kind==="staff"?docs:docs.map(item=>({...item,hold_id:null,disposal_id:null})),requests,history,events,canManage:administrator(viewer),canConfigure,
     canDownload:administrator(viewer)||viewer.kind==="client"&&!!configuration?.client_download,
-    uploadsAvailable:await uploadScreeningMode(db)!=="unavailable",
+    uploadsAvailable:caseOpen&&await uploadScreeningMode(db)!=="unavailable",
+    ...(upgraded?{upgraded,caseOpen,reviewNotes,checklist:await caseDocumentChecklistSummary(db,row.org_id,row.id),
+      ...(viewer.kind==="staff"?{templates:await caseDocumentTemplates(db,row,canConfigure)}:{})}:{}),
     policy:canConfigure?configuration:null,watermark:canConfigure?await clientWatermarkPolicy(db,row.org_id):null});
 }
 
@@ -123,49 +155,60 @@ async function submissionRequirement(db:Db,row:Case,requirement:string,category:
     WHERE q.id=? AND q.case_id=? AND q.org_id=? AND q.status<>'Cancelled' AND
       (q.status<>'Accepted' OR NOT EXISTS (SELECT 1 FROM client_documents d WHERE d.request_id=q.id AND d.deleted_at IS NULL
         AND (q.expected_category IS NULL OR d.category=q.expected_category)
-        AND NOT EXISTS (SELECT 1 FROM client_document_disposals p WHERE p.document_id=d.id AND p.status='Approved')))`,requirement,row.id,row.org_id);
+        AND NOT EXISTS (SELECT 1 FROM client_document_disposals p WHERE p.document_id=d.id AND p.status='Approved')
+        ${caseFileEnabled()?`AND d.applicant_visible AND NOT (d.verified_expiry_on IS NOT NULL AND d.verified_expiry_on<CURRENT_DATE
+          AND d.verified_expiry_version=(SELECT MAX(v.version) FROM client_document_versions v WHERE v.document_id=d.id))`:""}))`,requirement,row.id,row.org_id);
   if(requested?.expected_category&&requested.expected_category!==category)return fail(400,`Choose ${requested.expected_category} for this document request.`);
   return requested;
 }
 
 export async function uploadClientDocument(db:Db,viewer:Viewer,request:Request) {
-  if(viewer.kind!=="client")return fail(403,"Only the client can submit an original inside their case.");
-  await throttle(db,`client-document-upload:${viewer.id}`,30,300_000);
+  const upgraded=caseFileEnabled();
+  if(viewer.kind!=="client"&&!upgraded)return fail(403,"Only the client can submit an original inside their case.");
+  await throttle(db,`client-document-upload:${viewer.kind}:${viewer.id}`,30,300_000);
   const form=await uploadForm(request);
   const caseId=str(form.get("case"),"case",80),row=await scoped(db,viewer,tx=>accountScope(tx,viewer,caseId));
+  assertCaseFileOpen(row);
   const newCaseDocument=!(form.get("document"));
   const documentId=newCaseDocument?id():str(form.get("document"),"document",80);
   const requirement=newCaseDocument?str(form.get("requirement"),"document requirement",80,false)||null:null;
   const category=newCaseDocument?pick(form.get("category"),clientDocumentCategories,"document category"):"";
   const description=newCaseDocument?str(form.get("description"),"description",1000,false):"";
+  const priorDocument=newCaseDocument?null:await scoped(db,viewer,tx=>document(tx,row,documentId,viewer.kind==="client"));
+  const applicantVisible=priorDocument?.applicant_visible??(viewer.kind==="client"||form.get("applicantVisible")==="true");
+  if(upgraded&&requirement&&!applicantVisible)return fail(400,"A staff-only file cannot fulfil an applicant document requirement.");
   const expiry=documentExpiry(form.get("expiry"));
   const file=form.get("file");
   if(!(file instanceof Blob)||!file.size||file.size>clientDocumentMaxSize)return fail(413,"Choose a file up to 3 MB.");
   const filename=validUploadName(str((file as File).name,"file name",150)),bytes=Buffer.from(await file.arrayBuffer());
   const uploadId=str(form.get("uploadId"),"upload request",80,false)||id(),fileDigest=createHash("sha256").update(bytes).digest("hex");
   const receipt=async(tx:Db)=>{
-    const previous=await one<{document_id:string;sha256:string;version:number;category:string;description:string;request_id:string|null;submitted_expiry_on:string|null}>(tx,`SELECT v.document_id,v.sha256,v.version,d.category,d.description,d.request_id,v.submitted_expiry_on::text AS submitted_expiry_on
-      FROM client_document_versions v JOIN client_documents d ON d.id=v.document_id WHERE v.case_id=? AND v.org_id=? AND v.customer_id=? AND v.upload_nonce=?`,...caseArgs(row),uploadId);
+    const previous=await one<{document_id:string;sha256:string;version:number;category:string;description:string;request_id:string|null;submitted_expiry_on:string|null;applicant_visible?:boolean}>(tx,`SELECT v.document_id,v.sha256,v.version,d.category,d.description,d.request_id,
+      v.submitted_expiry_on::text AS submitted_expiry_on ${upgraded?",d.applicant_visible":""}
+      FROM client_document_versions v JOIN client_documents d ON d.id=v.document_id WHERE v.case_id=? AND v.org_id=? AND v.customer_id=? AND v.upload_nonce=?
+      ${upgraded&&viewer.kind==="client"?"AND d.applicant_visible":""}`,...caseArgs(row),uploadId);
     if(!previous)return null;
     if(previous.sha256!==fileDigest||previous.submitted_expiry_on!==expiry||(!newCaseDocument&&previous.document_id!==documentId)||
-      (newCaseDocument&&(previous.version!==1||previous.category!==category||previous.description!==description||previous.request_id!==requirement)))
+      (newCaseDocument&&(previous.version!==1||previous.category!==category||previous.description!==description||previous.request_id!==requirement||
+        (upgraded&&previous.applicant_visible!==applicantVisible))))
       return fail(409,"This upload was already used with different file details. Choose the file again.");
     return previous.document_id;
   };
   const known=await scoped(db,viewer,receipt);
   if(known)return json({ok:true,id:known,message:"Document was already submitted."});
-  if(!newCaseDocument)await scoped(db,viewer,tx=>document(tx,row,documentId));
   const inspected=await checkedFile(db,filename,bytes);
   const versionId=id(),key=`walshken-client/${row.id}/${documentId}/${versionId}`,backend=await clientDocumentBackend(db),uploadedAt=now();
-  await scoped(db,viewer,async tx=>{
+  await documentWrite(db,viewer,async tx=>{
     await one(tx,"SELECT id FROM organizations WHERE id=? FOR SHARE",row.org_id);
-    await run(tx,"INSERT INTO client_upload_pending_objects(storage_key,org_id,customer_id,storage_backend,created_at) VALUES(?,?,?,?,?)",key,row.org_id,row.customer_id,backend,uploadedAt);
+    await run(tx,`INSERT INTO client_upload_pending_objects(storage_key,org_id,customer_id,storage_backend,created_at${upgraded?",applicant_visible":""})
+      VALUES(?,?,?,?,?${upgraded?",?":""})`,key,row.org_id,row.customer_id,backend,uploadedAt,...(upgraded?[applicantVisible]:[]));
   });
   try {
-    if(backend==="preview-db")await scoped(db,viewer,tx=>storeClientObject(tx,row.org_id,row.customer_id,key,backend,bytes,inspected.mime));
+    if(backend==="preview-db")await scoped(db,viewer,tx=>storeClientObject(tx,row.org_id,row.customer_id,key,backend,bytes,inspected.mime,upgraded?applicantVisible:undefined));
     else await storeClientObject(db,row.org_id,row.customer_id,key,backend,bytes,inspected.mime);
-    const duplicate=await scoped(db,viewer,async tx=>{
+    const duplicate=await documentWrite(db,viewer,async tx=>{
       const current=await accountScope(tx,viewer,caseId,true);
+      assertCaseFileOpen(current);
       const existing=await receipt(tx);
       if(existing)return existing;
       let item:Document;
@@ -174,17 +217,20 @@ export async function uploadClientDocument(db:Db,viewer:Viewer,request:Request) 
           const requested=await submissionRequirement(tx,current,requirement,category);
           if(!requested)return fail(409,"This document already satisfies the request or the request is closed.");
         }
-        await run(tx,`INSERT INTO client_documents(id,org_id,case_id,customer_id,request_id,category,description,created_at,updated_at)
-          VALUES(?,?,?,?,?,?,?,?,?)`,documentId,current.org_id,current.id,current.customer_id,requirement,category,description,uploadedAt,uploadedAt);
-        item=await document(tx,current,documentId);
+        await run(tx,`INSERT INTO client_documents(id,org_id,case_id,customer_id,request_id,category,description,created_at,updated_at
+          ${upgraded?",applicant_visible,review_stage":""})
+          VALUES(?,?,?,?,?,?,?,?,?${upgraded?",?,'Uploaded'":""})`,documentId,current.org_id,current.id,current.customer_id,
+          requirement,category,description,uploadedAt,uploadedAt,...(upgraded?[applicantVisible]:[]));
+        item=await document(tx,current,documentId,viewer.kind==="client");
       }else{
-        item=await document(tx,current,documentId);
+        item=await document(tx,current,documentId,viewer.kind==="client");
         if(item.deleted_at||await one(tx,"SELECT id FROM client_document_disposals WHERE document_id=? AND status='Approved'",item.id))return fail(409,"This document is unavailable for replacement.");
         if(item.request_id){
           const requested=await one<{expected_category:string|null}>(tx,"SELECT expected_category FROM client_case_document_requests WHERE id=? AND org_id=? AND case_id=?",item.request_id,item.org_id,item.case_id);
           if(requested?.expected_category&&requested.expected_category!==item.category)return fail(400,"Upload this replacement from the document checklist using the required category.");
         }
-        await run(tx,"UPDATE client_documents SET review_status='Submitted',updated_at=? WHERE id=?",uploadedAt,item.id);
+        await run(tx,`UPDATE client_documents SET review_status='Submitted',updated_at=?
+          ${upgraded?",review_stage='Uploaded',applicant_review_comment=''":""} WHERE id=?`,uploadedAt,item.id);
       }
       const sequence=await one<{version:number}>(tx,"SELECT COALESCE(MAX(version),0)::int+1 AS version FROM client_document_versions WHERE document_id=?",item.id);
       const settings=await policy(tx,current.org_id);
@@ -198,7 +244,8 @@ export async function uploadClientDocument(db:Db,viewer:Viewer,request:Request) 
       if(item.request_id)await run(tx,"UPDATE client_case_document_requests SET status='Submitted',updated_at=? WHERE id=? AND org_id=? AND case_id=? AND status<>'Cancelled'",uploadedAt,item.request_id,current.org_id,current.id);
       await event(tx,viewer,item,newCaseDocument?"Uploaded":"Replaced",inspected.scanStatus,versionId);
       await notifyCaseStaff(tx,current,"Client document submitted",`A new document is ready to review for case ${current.reference}.`,versionId);
-      await notifyClient(tx,viewer.id,notice("Document received",`Walshken received a document for case ${current.reference}.`,`upload:${versionId}`));
+      if(!upgraded||applicantVisible)await notifyClient(tx,current.customer_id,notice(viewer.kind==="staff"?"Document added to your case":"Document received",
+        `A document is available for case ${current.reference}.`,`upload:${versionId}`));
       await run(tx,"DELETE FROM client_upload_pending_objects WHERE storage_key=? AND org_id=?",key,current.org_id);
       return null;
     });
@@ -218,7 +265,7 @@ export async function uploadClientDocument(db:Db,viewer:Viewer,request:Request) 
 }
 
 async function documentVersion(db:Db,viewer:Viewer,caseId:string,docId:string,versionId:string,download:boolean) {
-  const row=await accountScope(db,viewer,caseId),item=await document(db,row,docId);
+  const row=await accountScope(db,viewer,caseId),item=await document(db,row,docId,viewer.kind==="client");
   if(item.deleted_at||await one(db,"SELECT id FROM client_document_disposals WHERE document_id=? AND status IN ('Approved','Disposed')",docId))return fail(404,"The document is unavailable.");
   if(download&&!administrator(viewer)&&!(viewer.kind==="client"&&(await policy(db,row.org_id))?.client_download))return fail(403,"Your account is not authorized to download an original.");
   const version=await one<Version>(db,`SELECT * FROM client_document_versions WHERE org_id=? AND customer_id=? AND case_id=? AND document_id=? AND (?='' OR id=?)
@@ -274,13 +321,18 @@ async function finishDisposal(db:Db,disposal:Disposal,staff:Viewer) {
     await run(tx,"UPDATE client_documents SET deleted_at=?,updated_at=? WHERE id=?",at,at,item.id);
     await run(tx,"UPDATE client_document_disposals SET status='Disposed',disposed_at=? WHERE id=?",at,disposal.id);
     await event(tx,staff,item,"Originals disposed","All retained versions removed from private storage");
-    await notifyClient(tx,item.customer_id,notice("Document disposal completed","Walshken completed an authorized document disposal.",`disposed:${disposal.id}`));
+    if(item.applicant_visible!==false)await notifyClient(tx,item.customer_id,notice("Document disposal completed","Walshken completed an authorized document disposal.",`disposed:${disposal.id}`));
     return true;
   });
 }
 
 export async function clientDocumentAction(db:Db,viewer:Viewer,action:string,data:Record<string,unknown>) {
   const caseId=str(data.case,"case",80);
+  const upgraded=caseFileEnabled();
+  if(upgraded&&(action==="template-save"||action==="template-apply")){
+    if(viewer.kind!=="staff")return fail(403,"Only authorized staff may manage document templates.");
+    return changeCaseDocumentTemplate(db,viewer.actor,action,data);
+  }
   if(action==="watermark"||action==="watermark-sample"){
     if(viewer.kind!=="staff"||viewer.actor.role!=="super_admin")return fail(403,"Super Admin access is required.");
     const row=await accountScope(db,viewer,caseId),settings=parseClientWatermark(data);
@@ -316,7 +368,7 @@ export async function clientDocumentAction(db:Db,viewer:Viewer,action:string,dat
   const target=str(data.document,"document",80);
   const result=await db.transaction(async tx=>{
     if(action==="decide-deletion"&&administrator(viewer)&&viewer.kind==="staff")await one(tx,"SELECT id FROM organizations WHERE id=? FOR UPDATE",viewer.actor.org_id);
-    const row=await accountScope(tx,viewer,caseId,true),item=await document(tx,row,target);
+    const row=await accountScope(tx,viewer,caseId,true),item=await document(tx,row,target,viewer.kind==="client");
     if(item.deleted_at)return fail(404,"The document is unavailable.");
     if(action==="request-deletion"){
       if(viewer.kind!=="client"&&!administrator(viewer))return fail(403,"An authorized administrator must request staff disposal.");
@@ -328,11 +380,21 @@ export async function clientDocumentAction(db:Db,viewer:Viewer,action:string,dat
       return {message:"Deletion request submitted for review."};
     }
     if(viewer.kind!=="staff")return fail(403,"This document action is limited to authorized staff.");
-    if(action==="review"){
+    if(action==="review"||(upgraded&&action==="staff-note")){
+      assertCaseFileOpen(row);
       if(await one(tx,"SELECT id FROM client_document_disposals WHERE document_id=? AND status='Approved'",item.id))return fail(409,"This document was approved for disposal.");
-      const decision=pick(data.decision,["Accepted","Replacement requested"],"review decision"),reason=str(data.reason,"client-facing review note",1000,decision==="Replacement requested");
       const latest=await one<{id:string;version:number}>(tx,"SELECT id,version FROM client_document_versions WHERE document_id=? ORDER BY version DESC LIMIT 1",item.id);
       if(!latest||latest.id!==data.version)return fail(409,"This document has a newer version. Reload it before reviewing.");
+      const internalNote=upgraded?str(data.internalNote,"staff-only review note",2000,action==="staff-note"):"";
+      if(internalNote){
+        await run(tx,`INSERT INTO client_document_review_notes(id,org_id,case_id,customer_id,document_id,document_version,employee_id,note)
+          VALUES(?,?,?,?,?,?,?,?)`,id(),item.org_id,item.case_id,item.customer_id,item.id,latest.version,viewer.id,internalNote);
+        await audit(tx,viewer.actor,"Client document staff note saved","client document",item.id).run();
+      }
+      if(action==="staff-note")return {message:"Staff-only note saved."};
+      const stage=pick(data.decision,upgraded?["Accepted","Verified","Under review","Rejected","Replacement requested"]:["Accepted","Replacement requested"],"review decision");
+      const decision=stage==="Verified"?"Accepted":stage==="Under review"?"Submitted":stage==="Rejected"?"Replacement requested":stage;
+      const reason=str(data.reason,"review reason",1000,decision==="Replacement requested");
       if(decision==="Accepted"&&item.request_id){
         const request=await one<{expected_category:string|null}>(tx,"SELECT expected_category FROM client_case_document_requests WHERE id=? AND case_id=? AND org_id=? AND status<>'Cancelled'",item.request_id,row.id,row.org_id);
         if(request?.expected_category&&item.category!==request.expected_category)return fail(409,`This request requires a ${request.expected_category} submission before approval.`);
@@ -344,14 +406,18 @@ export async function clientDocumentAction(db:Db,viewer:Viewer,action:string,dat
         await run(tx,"UPDATE client_documents SET review_status=?,updated_at=?,verified_expiry_on=?,verified_expiry_version=? WHERE id=?",
           decision,now(),verifiedExpiry,verifiedExpiry?latest.version:null,item.id);
       }
+      if(upgraded)await run(tx,"UPDATE client_documents SET review_stage=?,applicant_review_comment=? WHERE id=?",
+        stage==="Accepted"?"Verified":stage,item.applicant_visible===false?"":reason,item.id);
       if(item.request_id)await run(tx,`UPDATE client_case_document_requests q SET updated_at=?,status=CASE WHEN ?='Replacement requested' THEN 'Replacement requested'
         WHEN EXISTS(SELECT 1 FROM client_documents d WHERE d.request_id=q.id AND d.deleted_at IS NULL
           AND (q.expected_category IS NULL OR d.category=q.expected_category) AND d.review_status<>'Accepted') THEN 'Submitted' ELSE 'Accepted' END
         WHERE q.id=? AND q.case_id=? AND q.org_id=? AND q.status<>'Cancelled'`,now(),decision,item.request_id,row.id,row.org_id);
-      await event(tx,viewer,item,"Reviewed",decision+(verifiedExpiry?` · Expiry verified ${verifiedExpiry}`:"")+(reason?`: ${reason}`:""),latest.id);
-      await notifyClient(tx,item.customer_id,notice(decision==="Accepted"?"Document accepted":"Replacement requested",
-        reason||`A document for case ${row.reference} was accepted.`,`review:${latest.id}:${decision}`));
-      return {message:decision==="Accepted"?"Document accepted.":"The client has been asked to submit a replacement."};
+      await event(tx,viewer,item,"Reviewed",stage+(verifiedExpiry?` · Expiry verified ${verifiedExpiry}`:"")+(reason?`: ${reason}`:""),latest.id);
+      if(item.applicant_visible!==false){
+        const summary=decision==="Accepted"?"Document verified":stage==="Rejected"?"Document rejected":decision==="Submitted"?"Document under review":"Replacement requested";
+        await notifyClient(tx,item.customer_id,notice(summary,reason.slice(0,600)||`A document review was updated for case ${row.reference}.`,`review:${latest.id}:${stage}`));
+      }
+      return {message:decision==="Accepted"?"Document verified.":stage==="Rejected"?"Document rejected.":decision==="Submitted"?"Document marked under review.":"Replacement requested."};
     }
     if(!administrator(viewer))return fail(403,"An authorized administrator must manage legal holds or disposal.");
     if(action==="hold"){
@@ -377,7 +443,7 @@ export async function clientDocumentAction(db:Db,viewer:Viewer,action:string,dat
     if(decision==="Approved")await checkDisposal(tx,item);
     await run(tx,"UPDATE client_document_disposals SET status=?,reviewed_by=?,reviewed_at=?,review_reason=? WHERE id=?",decision,viewer.id,now(),reason,disposal.id);
     await event(tx,viewer,item,decision==="Approved"?"Deletion approved":"Deletion declined",reason);
-    if(decision==="Declined")await notifyClient(tx,item.customer_id,notice("Document deletion decision","Walshken reviewed your request. Contact the company through your case for the decision details.",`deletion:${disposal.id}`));
+    if(decision==="Declined"&&item.applicant_visible!==false)await notifyClient(tx,item.customer_id,notice("Document deletion decision","Walshken reviewed your request. Contact the company through your case for the decision details.",`deletion:${disposal.id}`));
     return {message:decision==="Approved"?"Disposal approved.":"Deletion request declined.",disposal:decision==="Approved"?disposal:null};
   });
   if(result.disposal&&viewer.kind==="staff"){
@@ -400,7 +466,7 @@ export async function maintainClientDocuments(db:Db,org:string) {
   return {staged,disposed,reminders};
 }
 
-async function sendDocumentExpiryReminders(db:Db,org:string) {
+export async function sendDocumentExpiryReminders(db:Db,org:string) {
   const today=now().slice(0,10);
   return db.transaction(async tx=>{
     const jobs=await all<{customer_id:string;case_id:string;dedupe:string;expired:boolean}>(tx,`SELECT d.customer_id,d.case_id,reminder.dedupe,
@@ -413,6 +479,7 @@ async function sendDocumentExpiryReminders(db:Db,org:string) {
       CROSS JOIN LATERAL (SELECT 'expiry:'||v.id||':'||d.verified_expiry_on::text||':'||CASE
         WHEN d.verified_expiry_on<day.today THEN 'expired' WHEN d.verified_expiry_on<=day.today+7 THEN 'week' ELSE 'month' END AS dedupe) reminder
       WHERE d.org_id=? AND d.review_status='Accepted' AND d.deleted_at IS NULL AND c.client_status<>'Closed'
+        ${caseFileEnabled()?"AND d.applicant_visible AND c.internal_status<>'Closed'":""}
         AND d.verified_expiry_on<=day.today+30
         AND NOT EXISTS(SELECT 1 FROM client_document_versions newer WHERE newer.document_id=d.id AND newer.version>v.version)
         AND NOT EXISTS(SELECT 1 FROM client_document_disposals p WHERE p.document_id=d.id AND p.status='Approved')

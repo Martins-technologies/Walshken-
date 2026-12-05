@@ -6,7 +6,7 @@ import {tmpdir} from "node:os";
 import { GET,POST } from "../app/api/customer/[action]/route.ts";
 import { POST as webhook } from "../app/api/client-email/resend/route.ts";
 import { passwordHash } from "../lib/walshken/passwords.ts";
-import { database,digest,one,run } from "../lib/walshken/server.ts";
+import { database,digest,encryptSettings,one,run } from "../lib/walshken/server.ts";
 import { translateClient } from "../lib/walshken/client-locales.ts";
 
 const root=process.cwd(), scratch=mkdtempSync(join(tmpdir(),"walshken-client-security-"));
@@ -79,19 +79,27 @@ await call(admin,"account-access",200,{id:person.id,action:"Restored",reason:"Pr
 customer.ip="192.0.2.40";
 await call(customer,"sign-in",200,login);
 console.log("PASS locale policy and user preference, scoped Admin suspension and session revocation");
-const notice=randomUUID(), receipt=randomUUID(), secret=randomBytes(32);
-process.env.WALSHKEN_CLIENT_RESEND_WEBHOOK_SECRET="whsec_"+secret.toString("base64");
+const notice=randomUUID(), receipt=randomUUID(), secret=randomBytes(32), envFallbackSecret=randomBytes(32);
+process.env.WALSHKEN_CLIENT_RESEND_WEBHOOK_SECRET="whsec_"+envFallbackSecret.toString("base64");
+const sender=await encryptSettings("resend",{
+ apiKey:"re_fixture_email_provider",from:"staff@walshken.test",webhookSecret:"whsec_"+secret.toString("base64"),
+});
+await run(db,"INSERT INTO integrations(id,configuration,enabled) VALUES('resend',?,1)",sender);
 const issued=new Date().toISOString();
 await run(db,"INSERT INTO client_notifications(id,customer_id,type,title,body,href,dedupe_key,delivery,provider_receipt,created_at,available_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",notice,person.id,"appointment","Private appointment","Sign in","/customer/appointments","fixture","Accepted",receipt,issued,issued);
-async function emailEvent(kind,date,signed=true){
+async function emailEvent(kind,date,signingSecret=secret){
  const key="msg_"+randomBytes(8).toString("hex"),stamp=String(Math.floor(Date.now()/1000));
  const raw=JSON.stringify({type:kind,created_at:date,data:{email_id:receipt}});
- const signature=createHmac("sha256",secret).update(key+"."+stamp+"."+raw).digest("base64");
- return webhook(new Request(origin+"/api/client-email/resend",{method:"POST",headers:{"svix-id":key,"svix-timestamp":stamp,"svix-signature":"v1,"+(signed?signature:"invalid")},body:raw}));
+ const signature=signingSecret?createHmac("sha256",signingSecret).update(key+"."+stamp+"."+raw).digest("base64"):"invalid";
+ return webhook(new Request(origin+"/api/client-email/resend",{method:"POST",headers:{"svix-id":key,"svix-timestamp":stamp,"svix-signature":"v1,"+signature},body:raw}));
 }
-assert.equal((await emailEvent("email.delivered",issued,false)).status,401);
+assert.equal((await emailEvent("email.delivered",issued,null)).status,401);
+assert.equal((await emailEvent("email.delivered",issued,envFallbackSecret)).status,401);
 assert.equal((await emailEvent("email.delivered",issued)).status,200);
 assert.equal((await emailEvent("email.delivery_delayed",new Date(Date.now()-60_000).toISOString())).status,200);
 assert.equal((await one(db,"SELECT provider_delivery FROM client_notifications WHERE id=?",notice)).provider_delivery,"Delivered");
 assert((await call(customer,"notifications",200)).notifications.some(e=>e.id===notice&&e.delivery==="Delivered"));
-console.log("PASS signed delivery webhook, stale-event protection, and client-visible delivery status");
+await run(db,"UPDATE integrations SET enabled=0 WHERE id='resend'");
+assert.equal((await emailEvent("email.bounced",new Date(Date.now()+1000).toISOString())).status,503);
+assert.equal((await one(db,"SELECT provider_delivery FROM client_notifications WHERE id=?",notice)).provider_delivery,"Delivered");
+console.log("PASS encrypted saved webhook secret, stale-event protection, client-visible status, and disabled integration");

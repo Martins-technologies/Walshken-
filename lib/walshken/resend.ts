@@ -1,14 +1,23 @@
 import { decryptSettings, fail, one, type Db } from "./server";
 
-export type ResendSettings = { apiKey: string; from: string };
+export type ResendSettings = { apiKey: string; from: string; webhookSecret?: string; staffNotifications?: string };
 type EmailAction = { label: string; url: string };
 export type EmailContent = { subject: string; text: string; html?: string };
 type ResendPayload = EmailContent & { from: string; to: string[] };
 
 export function validateEmailSettings(settings: ResendSettings) {
-  if (!/^re_[A-Za-z0-9_-]{10,200}$/.test(settings.apiKey) || !/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(settings.from)) {
+  if (typeof settings.apiKey !== "string" || !/^re_[A-Za-z0-9_-]{10,200}$/.test(settings.apiKey)
+    || typeof settings.from !== "string" || !/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(settings.from)) {
     return fail(400, "Provide a Resend API key and a verified sender email address.");
   }
+  if (settings.webhookSecret && !validResendWebhookSecret(settings.webhookSecret)) {
+    return fail(400, "Use the signing secret from the Resend webhook endpoint.");
+  }
+}
+
+export function validResendWebhookSecret(secret: string) {
+  return typeof secret === "string" && /^whsec_[A-Za-z0-9+/]{22,192}={0,2}$/.test(secret)
+    && Buffer.from(secret.slice(6), "base64").length >= 16;
 }
 
 export function sharedResendEnvironment() {
@@ -34,8 +43,8 @@ export async function resendSettings(db: Db, scope: "staff" | "client" = "staff"
   const qaClient = scope === "client" && (process.env.VERCEL_ENV === "preview" || process.env.NODE_ENV === "test");
   const clientKey = qaClient ? process.env.WALSHKEN_CLIENT_RESEND_API_KEY?.trim() : undefined;
   const clientFrom = qaClient ? process.env.WALSHKEN_CLIENT_RESEND_FROM?.trim() : undefined;
-  const configured = clientKey || clientFrom ? {apiKey:clientKey??"",from:clientFrom??""}
-    : saved ? await decryptSettings("resend",saved.configuration) as ResendSettings : sharedResendEnvironment();
+  const configured = saved ? await decryptSettings("resend",saved.configuration) as ResendSettings
+    : clientKey || clientFrom ? {apiKey:clientKey??"",from:clientFrom??""} : sharedResendEnvironment();
   if (configured) validateEmailSettings(configured);
   return configured;
 }

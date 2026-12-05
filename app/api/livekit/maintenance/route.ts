@@ -4,6 +4,7 @@ import { clientPortalEnabled } from "@/lib/walshken/client-feature";
 import { maintainClientDocuments } from "@/lib/walshken/client-documents";
 import { processClientNotificationEmails } from "@/lib/walshken/client-notifications";
 import { maintainClientAppointmentReminders } from "@/lib/walshken/client-appointments";
+import { maintainCaseFollowups } from "@/lib/walshken/client-case-followups";
 import { remindClientPayments } from "@/lib/walshken/client-payment-plans";
 import { purgeExpiredClientChallenges } from "@/lib/walshken/client-auth";
 import {processMeetingInvitationEmails} from "@/lib/walshken/meeting-invitation-email";
@@ -15,7 +16,7 @@ import { maintainMeetings } from "@/lib/walshken/meetings";
 import { purgeExpiredStaffChatDrafts } from "@/lib/walshken/staff-chat-drafts";
 import { maintainStaffChatProductivity } from "@/lib/walshken/staff-chat-productivity";
 import { maintainStaffWebPush } from "@/lib/walshken/staff-web-push";
-import { database, fail, handleError, json, orgId } from "@/lib/walshken/server";
+import { database, fail, handleError, json, now, orgId } from "@/lib/walshken/server";
 export const runtime="nodejs";
 export const maxDuration=60;
 export async function GET(request:Request){
@@ -34,6 +35,7 @@ export async function GET(request:Request){
       calls: await maintainClientCalls(db,orgId),
       documents: await maintainClientDocuments(db,orgId),
       appointments: await maintainClientAppointmentReminders(db,orgId),
+      caseFollowups: await maintainCaseFollowups(db,orgId,now(),Math.max(0,Math.min(3_000,40_000-(Date.now()-started)))),
       payments: await remindClientPayments(db),
       expiredChallenges: await purgeExpiredClientChallenges(db),
       notifications: await processClientNotificationEmails(db,Math.max(0,Math.min(8500,41000-(Date.now()-started)))),

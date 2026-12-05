@@ -1,5 +1,6 @@
-import {fail,type Db} from "./server";
+import {fail,id,type Db} from "./server";
 import {deliverResend,resendPayload,resendSettings,type EmailContent,type ResendSettings} from "./resend";
+import {resendPortalOrigin} from "./resend-settings";
 import {workspaceDatabase} from "./database";
 
 export type ClientEmailSender = ResendSettings;
@@ -12,15 +13,7 @@ export async function clientEmailAvailable() {
 }
 
 export function clientEmailOrigin() {
-  const preview = process.env.VERCEL_ENV === "preview";
-  const branch = process.env.VERCEL_BRANCH_URL || process.env.VERCEL_URL;
-  const configured = preview ? branch && `https://${branch}` : process.env.WALSHKEN_CLIENT_EMAIL_ORIGIN || process.env.WALSHKEN_STAFF_EMAIL_ORIGIN;
-  if (!configured) return null;
-  try {
-    const url = new URL(configured);
-    if (url.protocol === "https:" && !url.username && !url.password && (!preview || url.hostname.endsWith(".vercel.app"))) return url.origin;
-  } catch { /* Use the configured portal from the existing browser tab. */ }
-  return null;
+  return resendPortalOrigin("client");
 }
 
 export async function requireClientEmailSender(db: Db) {
@@ -31,4 +24,11 @@ export async function requireClientEmailSender(db: Db) {
 
 export async function sendClientEmail(sender: ClientEmailSender, recipient: string, message:EmailContent, key:string) {
   return deliverResend(sender,resendPayload(`Walshken <${sender.from}>`,recipient,message),key);
+}
+
+export async function verifyResendConnection(sender: ResendSettings) {
+  const result = await sendClientEmail(sender,"delivered@resend.dev",{
+    subject:"Walshken email connection test",text:"Walshken is verifying its saved sender using Resend's test address.",
+  },"walshken-resend-test/"+id());
+  if (!result.receipt) return fail(502,"Resend did not accept the test. Check the API key, verified sender and provider limits.");
 }

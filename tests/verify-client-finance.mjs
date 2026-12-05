@@ -6,6 +6,7 @@ import {join} from "node:path";
 import {GET as clientGet,POST as clientPost} from "../app/api/client-finance/route.ts";
 import {GET as staffGet,POST as staffPost} from "../app/api/client-finance/staff/route.ts";
 import {POST as webhookPost} from "../app/api/client-finance/stripe/route.ts";
+import {GET as workspaceGet,POST as workspacePost} from "../app/api/workspace/[...parts]/route.ts";
 import {workspaceDatabase} from "../lib/walshken/database.ts";
 import {withClientDb} from "../lib/walshken/client-feature.ts";
 
@@ -29,14 +30,18 @@ const files=[
  "20261127090600_client_finance.sql",
  "20261128104000_client_payment_plans.sql",
  "20261128105000_client_preferences_and_mfa.sql",
+ "20261205090001_client_case_file.sql",
+ "20261205090200_client_manual_payments.sql",
 ];
 for(const [index,file] of files.entries())copyFileSync(join(repo,"supabase","migrations",file),join(sandbox,"drizzle",String(100+index).padStart(4,"0")+"_"+file));
 copyFileSync(join(repo,"public","payroll-font.ttf"),join(sandbox,"public","payroll-font.ttf"));
 process.chdir(sandbox);
 Object.assign(process.env,{
  WALSHKEN_CLIENT_PORTAL_ENABLED:"1",WALSHKEN_REQUIRE_STAFF_MFA:"0",VERCEL_ENV:"preview",
- WALSHKEN_STRIPE_SECRET_KEY:"sk_test_"+randomBytes(24).toString("hex"),WALSHKEN_STRIPE_WEBHOOK_SECRET:"whsec_"+randomBytes(24).toString("hex"),
+ VERCEL_BRANCH_URL:"finance.walshken.test",VERCEL_URL:"individual-deployment.walshken.test",
+ WALSHKEN_INTEGRATION_KEY_V2:randomBytes(32).toString("base64"),
 });
+const savedStripe={provider:"stripe",enabled:"1",apiKey:"sk_test_"+randomBytes(24).toString("hex"),webhookSecret:"whsec_"+randomBytes(24).toString("hex")};
 const db=workspaceDatabase();
 const query=(sql,...params)=>db.prepare(sql,params);
 const site="https://finance.walshken.test",stamp=new Date().toISOString(),future=new Date(Date.now()+86_400_000).toISOString();
@@ -49,11 +54,21 @@ async function request(path,actor,body,expected=200,options={}){
   headers:{Origin:options.origin??site,...(actor?{Cookie:actor.cookie}:{}),...(body?{"Content-Type":"application/json"}:{}),...options.headers},
   body:body?(typeof body==="string"?body:JSON.stringify(body)):undefined,
  }));
- if(result.status!==expected)assert.fail(`Expected ${expected}, received ${result.status} for ${path} ${body?.action??""}: ${await result.text()}`);
+ if(![expected].flat().includes(result.status))assert.fail(`Expected ${expected}, received ${result.status} for ${path} ${body?.action??""}: ${await result.text()}`);
  return result;
 }
 const get=async(path,actor,expected=200)=>(await request(path,actor,null,expected)).json();
 const post=async(path,actor,body,expected=200)=>(await request(path,actor,body,expected)).json();
+async function integrationRequest(staffMember,settings,expected=200) {
+ const parts=settings?["integrations","save"]:["view","integrations"];
+ const handler=settings?workspacePost:workspaceGet;
+ const res=await handler(new Request(site+"/api/workspace/"+parts.join("/"),{
+  method:settings?"POST":"GET",headers:{Origin:site,Cookie:staffMember.cookie,"Content-Type":"application/json"},
+  body:settings?JSON.stringify(settings):undefined,
+ }),{params:Promise.resolve({parts})});
+ assert.equal(res.status,expected);
+ return res.json();
+}
 await query("INSERT INTO organizations(id,name,time_zone) VALUES('walshken','Walshken','UTC')").run();
 async function staff(role,name){
  const key=randomUUID(),email=key+"@staff.example.org",token=randomUUID()+randomUUID();
@@ -117,9 +132,15 @@ const invoicePdf=Buffer.from(await (await request("?kind=invoice&id="+invoice.id
 assert.equal(invoicePdf.subarray(0,5).toString(),"%PDF-");
 
 const actualFetch=globalThis.fetch;
-let sessionCounter=0,checkoutRequests=[];
+let sessionCounter=0,balanceChecks=0,checkoutRequests=[];
 globalThis.fetch=async(url,params)=>{
+ if(url==="https://api.stripe.com/v1/balance") {
+  assert.equal(params.headers.authorization,"Bearer "+savedStripe.apiKey);
+  balanceChecks++;
+  return Response.json({object:"balance",livemode:false});
+ }
  assert.equal(url,"https://api.stripe.com/v1/checkout/sessions");
+ assert.equal(params.headers.authorization,"Bearer "+savedStripe.apiKey);
  const form=params.body;
  assert.equal(new URL(form.get("success_url")).origin,site);
  assert.equal(form.get("line_items[0][price_data][unit_amount]"),"21525");
@@ -128,6 +149,21 @@ globalThis.fetch=async(url,params)=>{
  return Response.json({id:"cs_test_Session"+(++sessionCounter),url:"https://checkout.stripe.com/c/pay/test"+sessionCounter,expires_at:Math.floor(Date.now()/1000)+3600,livemode:false});
 };
 try {
+ await integrationRequest(assigned,undefined,403);
+ await integrationRequest(assigned,savedStripe,403);
+ const before=(await integrationRequest(seller)).stripeSetup;
+ assert.equal(before.mode,"unconfigured");
+ assert.equal(before.webhookUrl,site+"/api/client-finance/stripe","Webhook should use the stable branch URL");
+ assert.equal(before.events.length,4);
+ assert.equal(before.lastVerifiedAt,null);
+ await post("",owner,{action:"checkout",id:invoice.id},503);
+ await integrationRequest(seller,savedStripe);
+ assert.equal(balanceChecks,1,"Enabling the integration checks Stripe's API in the configured mode");
+ const configured=await integrationRequest(seller);
+ assert.equal(configured.stripeSetup.mode,"sandbox");
+ assert.equal(configured.stripeSetup.lastVerifiedAt,null,"An API key check cannot confirm webhook delivery");
+ assert(!JSON.stringify(configured).includes(savedStripe.apiKey));
+ assert(!JSON.stringify(configured).includes(savedStripe.webhookSecret));
  await post("",stranger,{action:"checkout",id:invoice.id},404);
  const first=await post("",owner,{action:"checkout",id:invoice.id});
  assert.match(first.url,/^https:\/\/checkout.stripe\.com/);
@@ -142,12 +178,13 @@ try {
    data:{object:{id:sessionId,object:"checkout.session",mode:"payment",livemode:false,payment_status:paymentStatus,currency:"cad",amount_total:invoice.total_minor,
       payment_intent:type.endsWith("expired")?null:"pi_Ref"+sessionId.at(-1),client_reference_id:payment.id,
       metadata:{walshken_payment_id:payment.id,walshken_invoice_id:invoice.id},...changes}}});
-  const tag=createHmac("sha256",process.env.WALSHKEN_STRIPE_WEBHOOK_SECRET).update(timestamp+"."+body).digest("hex");
+  const tag=createHmac("sha256",savedStripe.webhookSecret).update(timestamp+"."+body).digest("hex");
   return (await request("/stripe",null,body,expected,{headers:{"Stripe-Signature":`t=${timestamp},v1=${valid?tag:"0".repeat(64)}`}})).json();
  }
  await webhook(payment,"evt_NoSig","checkout.session.completed","cs_test_Session1","paid",400,{},undefined,false);
  await webhook(payment,"evt_Stale","checkout.session.completed","cs_test_Session1","paid",400,{},Math.floor(Date.now()/1000)-600);
  await webhook(payment,"evt_Mismatch","checkout.session.completed","cs_test_Session1","paid",400,{amount_total:123});
+ assert.equal((await integrationRequest(seller)).stripeSetup.lastVerifiedAt,null,"Rejected deliveries are not verification evidence");
  await webhook(payment,"evt_Failed","checkout.session.async_payment_failed","cs_test_Session1","unpaid");
  assert.equal((await get("",owner)).payments[0].status,"Failed");
  assert.equal((await get("",owner)).invoices[0].status,"Open");
@@ -170,7 +207,11 @@ try {
  await post("",owner,{action:"checkout",id:invoice.id},409);
  const notice=await query("SELECT count(*)::int AS count FROM client_notifications WHERE customer_id=? AND dedupe_key=?",owner.id,"payment-confirmed:"+next.id).first();
  assert.equal(notice.count,1,"Duplicate provider deliveries must not duplicate customer notification");
+ assert(Number.isFinite(Date.parse((await integrationRequest(seller)).stripeSetup.lastVerifiedAt)),"Dashboard should expose signed invoice webhook evidence");
+ await integrationRequest(seller,{...savedStripe,webhookSecret:"whsec_"+randomBytes(24).toString("hex")});
+ assert.equal((await integrationRequest(seller)).stripeSetup.lastVerifiedAt,null,"Signatures from before rotation do not verify the new endpoint");
 } finally { globalThis.fetch=actualFetch; }
+await query("DELETE FROM integrations WHERE id='stripe'").run();
 delete process.env.WALSHKEN_STRIPE_WEBHOOK_SECRET;
 assert.equal((await get("",owner)).checkoutMode,"unconfigured");
 process.env.WALSHKEN_STRIPE_WEBHOOK_SECRET="whsec_"+randomBytes(24).toString("hex");
@@ -181,7 +222,7 @@ process.env.VERCEL_ENV="production";
 process.env.WALSHKEN_STRIPE_SECRET_KEY="sk_test_"+randomBytes(24).toString("hex");
 assert.equal((await get("",owner)).checkoutMode,"unconfigured","Production must reject sandbox payments");
 process.env.VERCEL_ENV="preview";
-console.log("PASS authorized invoices, invoice PDF/totals, hosted checkout contract, signed webhooks, asynchronous payment, failed/replayed/out-of-order events, and private receipts");
+console.log("PASS encrypted Super Admin Stripe setup, sandbox activation, separate webhook verification, configuration rotation, hosted checkout, private receipts, and replay handling");
 
 const agreementDraft={caseId,action:"agreement-save",title:"Immigration services agreement",issuerName:"Walshken QA",
  terms:"This exact version defines approved company services.",undertakings:"Provide accurate records on request."};
@@ -360,4 +401,118 @@ try {
  assert.equal(checkoutCalls>=4,true);
 } finally {globalThis.fetch=actualFetch;}
 console.log("PASS installment plans, reminders, custom partials, concurrent checkout, exact balance, sequential receipts and authorized Stripe refund reconciliation");
+
+process.env.WALSHKEN_CASE_FILE_ENABLED="1";
+const manualClient=await customer("Applicant finance fixture"),manualCase=randomUUID();
+const clerk=await staff("super_admin","Case ledger administrator"),teamMember=await staff("employee","Case document reviewer");
+await query(`INSERT INTO client_cases(id,org_id,customer_id,reference,title,service,country,assigned_employee_id,representative_name,created_at,updated_at)
+  VALUES(?,'walshken',?,'CASE-LEDGER','Manual ledger case','Immigration','CA',?,'Representative',?,?)`,manualCase,manualClient.id,assigned.id,stamp,stamp).run();
+const membership=randomUUID();
+await query(`INSERT INTO client_case_team_members(id,org_id,case_id,employee_id,assigned_by,assigned_at)
+  VALUES(?,'walshken',?,?,?,?)`,membership,manualCase,teamMember.id,clerk.id,stamp).run();
+const financePath="/staff?caseId="+manualCase;
+await get(financePath,teamMember,404);
+await query("UPDATE client_case_team_members SET ended_by=?,ended_at=? WHERE id=?",clerk.id,stamp,membership).run();
+await query(`INSERT INTO client_case_team_members(id,org_id,case_id,employee_id,can_view_finance,assigned_by,assigned_at)
+  VALUES(?,'walshken',?,?,true,?,?)`,randomUUID(),manualCase,teamMember.id,clerk.id,stamp).run();
+assert.equal((await get(financePath,teamMember)).canManage,false);
+const ledgerInvoice=(await post("/staff",clerk,{...base,caseId:manualCase,items:[{description:"Consultation and case work",quantity:1,unitMinor:20000,taxBps:0}]})).id;
+await post("/staff",clerk,{caseId:manualCase,action:"invoice-issue",id:ledgerInvoice});
+const ledgerEntry={
+  caseId:manualCase,action:"manual-payment-record",id:ledgerInvoice,entry:randomUUID(),amountMinor:15000,
+  receivedOn:stamp.slice(0,10),method:"E-transfer",reference:"TEST-TRANSFER-150",notes:"Private ledger verification memo",confirmed:true,
+};
+await post("/staff",teamMember,ledgerEntry,403);
+await post("/staff",scopedAdmin,ledgerEntry,404);
+await post("/staff",clerk,{...ledgerEntry,confirmed:false},400);
+await post("/staff",clerk,{...ledgerEntry,receivedOn:future.slice(0,10)},400);
+assert.equal((await post("/staff",clerk,ledgerEntry)).id,ledgerEntry.entry);
+assert.equal((await post("/staff",clerk,ledgerEntry)).id,ledgerEntry.entry);
+await post("/staff",clerk,{...ledgerEntry,notes:"Different verification memo"},409);
+await post("/staff",clerk,{...ledgerEntry,entry:randomUUID(),amountMinor:1},409);
+const ledgerView=await get("?caseId="+manualCase,manualClient);
+assert.equal(ledgerView.invoices[0].balance_minor,5000);
+assert.deepEqual(ledgerView.totals,[{currency:"CAD",invoiced_minor:"20000",received_minor:"15000",outstanding_minor:"5000"}]);
+assert.equal(ledgerView.payments.length,1);
+assert.equal(ledgerView.payments[0].manual_method,"E-transfer");
+assert.equal(ledgerView.payments[0].received_on,ledgerEntry.receivedOn);
+assert.equal(ledgerView.payments[0].recorded_by,undefined);
+assert.doesNotMatch(JSON.stringify(ledgerView),/Private ledger verification memo|Case ledger administrator/);
+const ownStaffView=await get(financePath,clerk);
+assert.equal(ownStaffView.payments[0].recorded_by,"Case ledger administrator");
+assert.match(ownStaffView.activity.find(row=>row.action==="Manual payment recorded").summary,/Private ledger verification memo/);
+await get("?caseId="+manualCase,owner,404);
+await get("?kind=receipt&id="+ledgerEntry.entry,owner,404);
+const manualReceipt=await request("?kind=receipt&id="+ledgerEntry.entry,manualClient);
+assert.equal(Buffer.from(await manualReceipt.arrayBuffer()).subarray(0,5).toString(),"%PDF-");
+assert.match(manualReceipt.headers.get("content-disposition"),/MR-/);
+
+const finalPayments=await Promise.all(["A","B"].map(suffix=>request("/staff",clerk,{
+  ...ledgerEntry,entry:randomUUID(),reference:"TEST-COMPETING-"+suffix,amountMinor:5000,
+},[200,409])));
+assert.deepEqual(finalPayments.map(response=>response.status).sort(),[200,409]);
+const fullInvoice=(await get("?caseId="+manualCase,manualClient)).invoices[0];
+assert.equal(fullInvoice.status,"Paid");
+assert.equal(fullInvoice.balance_minor,0);
+await assert.rejects(query("UPDATE client_manual_payments SET amount_minor=1 WHERE id=?",ledgerEntry.entry).run(),/immutable/);
+await assert.rejects(query("UPDATE client_invoices SET status='Open' WHERE id=?",ledgerInvoice).run(),/immutable/);
+const reversal={caseId:manualCase,action:"manual-payment-reverse",id:ledgerInvoice,paymentId:ledgerEntry.entry,reason:"Internal correction evidence"};
+await post("/staff",assigned,reversal,403);
+await post("/staff",clerk,reversal);
+await post("/staff",clerk,reversal);
+const corrected=await get("?caseId="+manualCase,manualClient);
+assert.equal(corrected.invoices[0].status,"Open");
+assert.deepEqual(corrected.totals,[{currency:"CAD",invoiced_minor:"20000",received_minor:"5000",outstanding_minor:"15000"}]);
+assert.equal(corrected.payments.find(row=>row.id===ledgerEntry.entry).status,"Reversed");
+assert.doesNotMatch(JSON.stringify(corrected),/Internal correction evidence/);
+await assert.rejects(query("DELETE FROM client_manual_payment_reversals WHERE payment_id=?",ledgerEntry.entry).run(),/immutable/);
+assert.equal((await get("?summary=1",manualClient)).balances[0].amount_minor,"15000");
+
+const usdInvoice=(await post("/staff",clerk,{...base,caseId:manualCase,currency:"USD",items:[{description:"Additional service",quantity:1,unitMinor:7500,taxBps:0}]})).id;
+await post("/staff",clerk,{caseId:manualCase,action:"invoice-issue",id:usdInvoice});
+assert.deepEqual((await get("?caseId="+manualCase,manualClient)).totals,[
+  {currency:"CAD",invoiced_minor:"20000",received_minor:"5000",outstanding_minor:"15000"},
+  {currency:"USD",invoiced_minor:"7500",received_minor:"0",outstanding_minor:"7500"},
+]);
+await post("/staff",clerk,{...ledgerEntry,entry:randomUUID(),amountMinor:4000});
+assert.equal((await get("?summary=1",manualClient)).balances[0].amount_minor,"11000");
+
+let providerAmount;
+globalThis.fetch=async(url,options)=>{
+  assert.equal(url,"https://api.stripe.com/v1/checkout/sessions");
+  providerAmount=options.body.get("line_items[0][price_data][unit_amount]");
+  return Response.json({id:"cs_test_CombinedBalance",url:"https://checkout.stripe.com/c/pay/combined",
+    expires_at:Math.floor(Date.now()/1000)+3600,livemode:false});
+};
+try {
+  await post("",manualClient,{action:"checkout",id:ledgerInvoice});
+  assert.equal(providerAmount,"11000","Stripe checkout must subtract settled manual payments");
+  await post("/staff",clerk,{...ledgerEntry,entry:randomUUID(),reference:"TEST-WHILE-CHECKOUT",amountMinor:100},409);
+  const second=(await get("?caseId="+manualCase,manualClient)).payments.find(row=>row.status==="Paid"&&row.manual_method);
+  await post("/staff",clerk,{...reversal,paymentId:second.id},409);
+} finally {globalThis.fetch=actualFetch;}
+
+await query("GRANT SELECT,INSERT ON client_manual_payments,client_manual_payment_reversals,client_finance_activity TO finance_qa_runtime").run();
+await query("GRANT SELECT ON client_payments TO finance_qa_runtime").run();
+await query("GRANT UPDATE (status) ON client_invoices TO finance_qa_runtime").run();
+await query("GRANT EXECUTE ON FUNCTION client_manual_paid_total(text,text) TO finance_qa_runtime").run();
+await query("CREATE POLICY finance_qa_payment_lock ON client_invoices FOR UPDATE TO finance_qa_runtime USING(org_id='walshken')").run();
+await query("CREATE POLICY finance_qa_checkouts ON client_payments FOR SELECT TO finance_qa_runtime USING(org_id='walshken')").run();
+for(const relation of ["client_manual_payments","client_manual_payment_reversals","client_finance_activity"]){
+  await query(`CREATE POLICY case_finance_fixture ON ${relation} FOR ALL TO finance_qa_runtime USING (org_id='walshken') WITH CHECK(org_id='walshken')`).run();
+}
+await query("SET ROLE finance_qa_runtime").run();
+const manualEvidence=tx=>tx.prepare(`SELECT (SELECT count(*)::int FROM client_manual_payments) AS payments,
+  (SELECT count(*)::int FROM client_manual_payment_reversals) AS reversals,(SELECT count(*)::int FROM client_finance_activity) AS notes`,[]).first();
+assert.deepEqual(await withClientDb(db,owner.id,manualEvidence),{payments:0,reversals:0,notes:0});
+assert.deepEqual(await withClientDb(db,manualClient.id,manualEvidence),{payments:3,reversals:1,notes:0});
+await assert.rejects(withClientDb(db,manualClient.id,tx=>tx.prepare(`INSERT INTO client_manual_payments
+  (id,org_id,invoice_id,customer_id,amount_minor,currency,method,reference,received_on,created_at)
+  VALUES(?,'walshken',?,?,1,'USD','Other','Applicant cannot record receipts',?,?)`,
+  [randomUUID(),usdInvoice,manualClient.id,stamp.slice(0,10),stamp]).run()),/row-level security/);
+await query("RESET ROLE").run();
+await query("SET ROLE anon").run();
+await assert.rejects(query("SELECT * FROM client_manual_payments").run(),/permission denied/);
+await query("RESET ROLE").run();
+console.log("PASS scoped case finance, verified manual receipt, exact CAD 150/200 balance, mixed currencies, auditable correction, concurrency, Stripe remainder and RLS privacy");
 process.exit(0);

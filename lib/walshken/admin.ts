@@ -1,4 +1,6 @@
 import {clientPortalEnabled} from "./client-feature";
+import {verifyResendConnection} from "./client-email";
+import {validateEmailSettings,type ResendSettings} from "./resend-settings";
 import {validateStripeSettings,verifyStripeConnection} from "./client-finance-payments";
 import {requireEmployeeAction,requireOrganizationAction} from './staff-authority';
 import {managementTeamsEnabled,organizationMembershipAction} from './staff-unit-memberships';
@@ -13,7 +15,7 @@ import {employmentEngineEnabled} from "./employment-catalog";
 import { verifiedStaffLocation } from "./jurisdiction-readiness";
 import {staffReadinessEnabled} from "./staff-permissions";
 import {peopleScope} from "./staff-governance";
-import {sendAccessCode,validateEmailSettings,verifyScanner} from "./staff-delivery";
+import {sendAccessCode,verifyScanner} from "./staff-delivery";
 import { passwordHash, passwordMatches } from "./passwords";
 import { staffEmailOrigin } from "./resend";
 import { loginUsernamePattern, staffIdentityEnabled } from "./staff-identity-policy";
@@ -271,7 +273,7 @@ export async function adminAction(db: Db, actor: Actor, area: string, action: st
         return json({ok:true,temporaryPassword:temporary.password,username,expiresAt:temporary.expiresAt,message:"Temporary password issued and existing sessions ended."});
       });
     }
-    if (action === "invite" || (action === "email-invite" && staffReadinessEnabled())) {
+    if (action === "invite" || (action === "email-invite" && (staffReadinessEnabled() || clientPortalEnabled()))) {
       requireSuper(actor);
       if (employee.status !== "Active" || employee.employment_status==="Ended") return fail(409, "Reactivate this employee first.");
       if (!employee.email) return fail(409,"This employee has no work email. Issue a temporary password for private handoff.");
@@ -474,6 +476,12 @@ export async function adminAction(db: Db, actor: Actor, area: string, action: st
     const settings=await integrationSettings(db,key);
     if(!settings)return fail(409,'Save and enable this integration before testing it.');
     try{
+      if(provider.id==='resend'){
+        validateEmailSettings(settings as ResendSettings);
+        await verifyResendConnection(settings as ResendSettings);
+        await audit(db,actor,'Integration connection test succeeded','integration',key).run();
+        return json({ok:true,message:'Resend accepted the test email to its test address.'});
+      }
       if(provider.id==='stripe'){
         await verifyStripeConnection(settings);
         await audit(db,actor,'Integration connection test succeeded','integration',key).run();
@@ -521,7 +529,7 @@ export async function adminAction(db: Db, actor: Actor, area: string, action: st
       return json({ ok:true,message:"Integration disabled." });
     }
     const settings: Record<string,string> = {};
-    for (const [key, label] of provider.fields) settings[key] = str(data[key],label,400);
+    for (const [key, label] of provider.fields) settings[key] = str(data[key],label,400,provider.id!=="resend"||key!=="webhookSecret");
     const storageProvider=["recording-storage","document-storage-review","client-document-storage"].includes(provider.id);
     if(provider.id==="livekit") {
       validateLiveKit(settings as LiveKitSettings);
@@ -532,7 +540,11 @@ export async function adminAction(db: Db, actor: Actor, area: string, action: st
       validateStorage(settings as RecordingStorage);
     }
     if(provider.id==="payroll-calculator-review"){if(!payrollEnabled())return fail(404,"Payroll is not enabled here.");validateCalculatorSettings(settings as CalculatorSettings);if(data.enabled==="1")await verifyCalculatorConnection(settings as CalculatorSettings);}
-    if (provider.id==="resend") validateEmailSettings(settings as {apiKey:string;from:string});
+    if (provider.id==="resend") {
+      if (!settings.webhookSecret) settings.webhookSecret = (await integrationSettings(db,integrationId,false))?.webhookSecret ?? "";
+      settings.staffNotifications = "1";
+      validateEmailSettings(settings as ResendSettings);
+    }
     if (provider.id==="stripe") {
       validateStripeSettings(settings);
       if(data.enabled==="1")await verifyStripeConnection(settings);

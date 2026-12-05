@@ -4,6 +4,8 @@ import { setTimeout as wait } from "node:timers/promises";
 import { Pool, type PoolClient } from "pg";
 import { attachDatabasePool } from "@vercel/functions";
 import type { PGlite } from "@electric-sql/pglite";
+import { requireCaseFilePreviewTarget } from "./case-file-preview-target";
+import { previewDatabasePaused } from "./preview-database";
 
 type Result = { rows: unknown[]; count: number };
 type Adapter = {
@@ -88,15 +90,19 @@ function postgresAdapter(pool: Pool): Adapter {
 function pooledPostgres(url: string) {
   const ca = process.env.WALSHKEN_DATABASE_CA?.trim();
   const preview = process.env.VERCEL_ENV === "preview";
+  const caseFilePreview = preview && process.env.WALSHKEN_CASE_FILE_ENABLED === "1";
+  if (caseFilePreview) {
+    requireCaseFilePreviewTarget(url, process.env.WALSHKEN_CLIENT_PREVIEW_SCHEMA, process.env.WALSHKEN_CASE_FILE_QA_BRANCH_REF);
+  }
   const config: import("pg").PoolConfig = { connectionString: url };
-  if (ca) {
+  if (ca || caseFilePreview) {
     const connection = new URL(url);
     // pg lets SSL options in the URL override the configured CA.
     for (const key of ["ssl", "sslmode", "sslcert", "sslkey", "sslrootcert"]) {
       connection.searchParams.delete(key);
     }
     config.connectionString = connection.toString();
-    config.ssl = { ca, rejectUnauthorized: true };
+    config.ssl = { ...(ca ? {ca} : {}), rejectUnauthorized: true };
   }
   const pool = new Pool({
     ...config,
@@ -165,6 +171,7 @@ export class Db {
   }
 }
 export function workspaceDatabase() {
+  if (previewDatabasePaused()) return null;
   const url = process.env.DATABASE_URL;
   if (url) {
     return new Db(async () => state.walshkenPg ??= pooledPostgres(url));
