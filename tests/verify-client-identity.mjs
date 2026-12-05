@@ -6,10 +6,11 @@ import {join} from "node:path";
 import {GET,POST} from "../app/api/customer/[action]/route.ts";
 import {POST as createStaffCase} from "../app/api/client-casework/route.ts";
 import {GET as readClientCase} from "../app/api/client-cases/route.ts";
+import {POST as workspace} from "../app/api/workspace/[...parts]/route.ts";
 import {clientActor} from "../lib/walshken/customer.ts";
 import {purgeExpiredClientChallenges} from "../lib/walshken/client-auth.ts";
 import {notifyClient,processClientNotificationEmails} from "../lib/walshken/client-notifications.ts";
-import {database,digest,encryptSettings,one,run} from "../lib/walshken/server.ts";
+import {database,digest,one,run} from "../lib/walshken/server.ts";
 
 const root=process.cwd(), sandbox=mkdtempSync(join(tmpdir(),"walshken-client-identity-"));
 symlinkSync(join(root,"drizzle"),join(sandbox,"drizzle"),"dir");
@@ -24,12 +25,14 @@ process.on("exit",()=>rmSync(sandbox,{recursive:true,force:true}));
 process.env.WALSHKEN_INTEGRATION_KEY=randomBytes(32).toString("base64");
 process.env.WALSHKEN_CLIENT_EMAIL_ORIGIN="https://client.walshken.test";
 const origin=process.env.WALSHKEN_CLIENT_EMAIL_ORIGIN;
+process.env.WALSHKEN_STAFF_EMAIL_ORIGIN=origin;
 const id=randomBytes(5).toString("hex");
 const browser=(number)=>({cookie:"",ip:`192.0.2.${number}`});
 const old=browser(60),first=browser(61),second=browser(62),peer=browser(63);
 const credential=(address,name="Jordan reviewer")=>({name,email:`${address}-${id}@walshken.test`,password:randomBytes(18).toString("hex")});
 const account=credential("current"),legacy=credential("legacy"),other=credential("other","Another reviewer");
 const db=database();
+const beyond=(milliseconds)=>new Date(Date.now()+milliseconds).toISOString();
 async function request(action,expected,body,context=first,source=origin) {
  const headers={origin:source,"x-vercel-forwarded-for":context?.ip??"192.0.2.250","user-agent":"Mozilla/5.0 Macintosh Chrome/136",
    ...(body?{"content-type":"application/json"}:{}),...(context?.cookie?{cookie:context.cookie}:{})};
@@ -50,20 +53,66 @@ process.env.WALSHKEN_CLIENT_PORTAL_ENABLED="1";
 await request("status",401,undefined,old);
 await request("sign-up",503,registration(account));
 assert.equal(await one(db,"SELECT id FROM customers WHERE email=?",account.email),null);
-await run(db,"INSERT INTO integrations(id,configuration,enabled) VALUES('resend',?,1)",
- await encryptSettings("resend",{apiKey:"re_test_client_mocked",from:"staff@notify.walshken.test"}));
+
+const administrator=browser(64),employee=browser(65);
+const staffAccount={id:randomUUID(),email:credential("employee").email,password:randomBytes(18).toString("hex")};
+await run(db,"INSERT INTO organizations(id,name) VALUES ('walshken','Walshken') ON CONFLICT(id) DO NOTHING");
+for (const [context,role] of [[administrator,"super_admin"],[employee,"employee"]]) {
+ const staffId=role==="employee"?staffAccount.id:randomUUID(),staffToken=randomUUID()+randomUUID();
+ const staffEmail=role==="employee"?staffAccount.email:credential(role).email;
+ await run(db,"INSERT INTO employees(id,org_id,employee_no,name,email,role) VALUES (?,'walshken',?,'Authorized Reviewer',?,?)",
+  staffId,"COMPANY-"+role+"-"+id,staffEmail,role);
+ await run(db,"INSERT INTO sessions(id,employee_id,expires_at,agent) VALUES (?,?,?,'identity-test')",await digest(staffToken),staffId,beyond(3600_000));
+ context.cookie="walshken_session="+staffToken;
+}
+const sender={provider:"resend",from:"staff@notify.walshken.test",apiKey:"re_test_client_mocked",enabled:"1",
+ webhookSecret:"whsec_"+randomBytes(32).toString("base64")};
+async function staffRequest(context,area,action,expected,values) {
+ const response=await workspace(new Request(origin+"/api/workspace/"+area+"/"+action,{
+  method:"POST",headers:{origin,cookie:context.cookie,"x-vercel-forwarded-for":context.ip,"content-type":"application/json"},
+  body:JSON.stringify(values),
+ }),{params:Promise.resolve({parts:[area,action]})});
+ const body=await response.json();
+ assert.equal(response.status,expected,action+" "+JSON.stringify(body));
+ assert(!JSON.stringify(body).includes(sender.apiKey));
+ assert(!JSON.stringify(body).includes(sender.webhookSecret));
+ return body;
+}
+const setEmail=(context,action,expected,values)=>staffRequest(context,"integrations",action,expected,values);
+await setEmail(employee,"save",403,sender);
+await setEmail(administrator,"save",400,{...sender,webhookSecret:"incomplete"});
+await setEmail(administrator,"save",200,sender);
+const configured=await one(db,"SELECT configuration,enabled FROM integrations WHERE id='resend'");
+assert.equal(configured.enabled,1);
+assert(!configured.configuration.includes(sender.apiKey));
+assert(!configured.configuration.includes(sender.webhookSecret));
+process.env.WALSHKEN_CLIENT_RESEND_API_KEY="re_ignored_legacy_sender_key";
+process.env.WALSHKEN_CLIENT_RESEND_FROM="old@walshken.test";
 
 const originalFetch=globalThis.fetch, outgoing=[];
 let providerStatus=200;
 globalThis.fetch=async(url,options)=>{
  assert.equal(url,"https://api.resend.com/emails");
+ assert.equal(new Headers(options.headers).get("authorization"),"Bearer "+sender.apiKey);
  const data=JSON.parse(options.body);
  outgoing.push({id:options.headers["Idempotency-Key"],...data});
  return Response.json(providerStatus===200?{id:`fixture_${outgoing.length}`}:{message:"unavailable"},{status:providerStatus});
 };
 const codeFor=(mailbox)=>[...outgoing].reverse().find(mail=>mail.to[0]===mailbox&&/Enter \d{6}/.test(mail.text)).text.match(/Enter (\d{6})/)[1];
-const beyond=(milliseconds)=>new Date(Date.now()+milliseconds).toISOString();
 try {
+ await setEmail(employee,"test",403,{provider:"resend"});
+ await setEmail(administrator,"test",200,{provider:"resend"});
+ assert.deepEqual(outgoing.at(-1).to,["delivered@resend.dev"]);
+ const issued=await staffRequest(administrator,"employees","email-invite",200,{id:staffAccount.id});
+ assert(!issued.code,"Accepted access email must avoid displaying the access code");
+ const invite=outgoing.at(-1);
+ assert.deepEqual(invite.to,[staffAccount.email]);
+ assert(invite.text.includes(origin+"/staff"),"Staff email must target the selected portal");
+ const activationCode=invite.text.match(/within 48 hours: ([A-Za-z0-9_-]+)\./)?.[1];
+ assert(activationCode);
+ await staffRequest(browser(68),"session","activate",200,{email:staffAccount.email,password:staffAccount.password,code:activationCode});
+ await staffRequest(browser(69),"session","activate",403,{email:staffAccount.email,password:staffAccount.password,code:activationCode});
+ assert((await one(db,"SELECT activated_at FROM employees WHERE id=?",staffAccount.id)).activated_at);
  await request("sign-up",403,registration(account),first,"https://different.walshken.test");
  providerStatus=503;
  await request("sign-up",503,registration(account));
@@ -120,12 +169,6 @@ try {
  assert(!stored.encrypted_details.includes(details.address));
  await request("profile",409,details);
  await request("profile-verification",401,{id:customer.id,version:1,fields:["name"],reason:"Test denied access"});
- const administrator=browser(64),staffId=randomUUID(),staffToken=randomUUID()+randomUUID();
- await run(db,"INSERT INTO organizations(id,name) VALUES ('walshken','Walshken') ON CONFLICT(id) DO NOTHING");
- await run(db,"INSERT INTO employees(id,org_id,employee_no,name,email,role) VALUES (?,'walshken',?,'Authorized Reviewer',?,'super_admin')",
-  staffId,"COMPANY-"+id,credential("company").email);
- await run(db,"INSERT INTO sessions(id,employee_id,expires_at,agent) VALUES (?,?,?,'identity-test')",await digest(staffToken),staffId,beyond(3600_000));
- administrator.cookie="walshken_session="+staffToken;
  await request("profile-verification",200,{id:customer.id,version:1,fields:["name"],reason:"Verified against approved identity evidence"},administrator);
  await request("profile",403,{version:2,name:"Changed legal name"});
  assert.equal((await request("profile",200,undefined,peer)).profile.passportNumber,"");
@@ -241,6 +284,11 @@ try {
  assert.equal((await one(db,"SELECT case_intake_pending_at FROM customers WHERE id=?",pending.id)).case_intake_pending_at,null);
  await request("verify",400,{challengeId:activation.challengeId,code:codeFor(started.email)},onboarded);
  console.log("PASS staff-created applicant, preserved case ownership after OTP activation, duplicate protection and password-reset gating");
+ const sent=outgoing.length;
+ await setEmail(administrator,"disable",200,{provider:"resend"});
+ await request("sign-up",503,registration(credential("after-disable")),browser(66));
+ assert.equal(outgoing.length,sent,"Disabling the saved sender must suppress the legacy Preview environment fallback");
+ console.log("PASS authorized encrypted Resend setup, safe test address, signup using the saved sender and explicit disconnection");
 } finally {
  globalThis.fetch=originalFetch;
 }

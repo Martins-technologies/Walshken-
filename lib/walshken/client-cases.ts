@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { caseFileEnabled, clientPortalEnabled } from "./client-feature";
 import { notifyClient } from "./client-notifications";
-import { all, canSuper, country, date, digest, email, fail, id, integer, json, now, one, orgId, pick, requireStaff, run, scope, str, throttle, type Actor, type Db } from "./server";
+import { all, audit, canSuper, country, date, digest, email, fail, id, integer, json, now, one, orgId, pick, requireStaff, requireSuper, run, scope, str, throttle, type Actor, type Db } from "./server";
 import { taskDataset } from "./tasks";
 import { clientDocumentCategories } from "./client-document-types";
 import { passwordHash } from "./passwords";
@@ -20,6 +20,10 @@ export type ClientCase = {
   service_id?:string|null; application_type?:string; priority?:typeof caseFilePriorities[number];
 };
 type CasePermissions = { sql:string; args:unknown[] };
+type WebsiteInquiry = {
+  id: string; name: string | null; email: string; country: string; service: string | null;
+  message: string | null; created_at: string; status: string; customer_id: string | null;
+};
 
 export function requireClientCases() {
   if (!clientPortalEnabled()) return fail(404, "Client casework is unavailable.");
@@ -216,7 +220,34 @@ export async function staffCaseView(db:Db,actor:Actor,target:string,search="",pa
     account_state:customer.suspended_at?"Suspended":customer.email_verified_at?"Active":"Awaiting verification",
   }:customer;
   return {case:row,customer:applicant,employees,assignments,notes,requests,updates,messages,events,canManage:admin,canPrivacy:canSuper(actor),viewer:actor.id,
-    ...(caseFileEnabled()?{caseServices,canViewFinance:await canViewCaseFinance(db,actor,row)}:{})};
+    ...(caseFileEnabled()?{
+      caseServices,
+      canViewFinance:await canViewCaseFinance(db,actor,row),
+      ...(admin?{websiteInquiries:await all(db,`SELECT i.id,i.name,i.email,i.message,i.created_at,i.status,l.linked_at
+        FROM client_case_inquiries l JOIN inquiries i ON i.id=l.inquiry_id
+        WHERE l.org_id=? AND l.case_id=? ORDER BY i.created_at DESC,i.id DESC LIMIT 100`,row.org_id,row.id)}:{}),
+    }:{})};
+}
+
+function requireCaseInquiryIntake(actor: Actor) {
+  if (!caseFileEnabled()) return fail(404,"Website enquiry intake is unavailable.");
+  requireSuper(actor);
+  if (actor.org_id!==orgId) return fail(403,"This website enquiry queue is outside your organization.");
+}
+
+export async function staffCaseInquiryView(db: Db, actor: Actor, search: string, page: number, selected: string) {
+  requireCaseInquiryIntake(actor);
+  const pageSize=25, query=search.toLowerCase();
+  const rows=await all<WebsiteInquiry & {case_id:string|null;case_reference:string|null;account_exists:boolean}>(db,`
+    SELECT i.id,i.name,i.email,i.country,i.service,i.message,i.created_at,i.status,i.customer_id,
+      c.id AS case_id,c.reference AS case_reference,(i.customer_id IS NOT NULL OR matched.id IS NOT NULL) AS account_exists
+    FROM inquiries i LEFT JOIN customers matched ON i.customer_id IS NULL AND matched.email=lower(i.email)
+    LEFT JOIN client_case_inquiries link ON link.inquiry_id=i.id AND link.org_id=?
+    LEFT JOIN client_cases c ON c.id=link.case_id AND c.org_id=link.org_id
+    WHERE i.kind='inquiry' AND (?='' OR i.id=?)
+      AND (?='' OR strpos(lower(concat_ws(' ',i.id,i.name,i.email,c.reference)),?)>0)
+    ORDER BY i.created_at DESC,i.id DESC LIMIT ? OFFSET ?`,actor.org_id,selected,selected,query,query,pageSize+1,page*pageSize);
+  return {rows:rows.slice(0,pageSize),more:rows.length>pageSize,services:await caseFileCatalog(db)};
 }
 
 async function caseFileDetails(db:Db,data:Record<string,unknown>,existing?:ClientCase) {
@@ -243,7 +274,7 @@ async function caseRepresentative(db:Db,actor:Actor,data:Record<string,unknown>)
   return {employee,alias,designation};
 }
 
-async function newCase(db:Db, customer:CaseCustomer, data:Record<string,unknown>, employee?:Actor) {
+async function newCase(db:Db, customer:CaseCustomer, data:Record<string,unknown>, employee?:Actor, notifyApplicant=true) {
   const customerId=customer.id,organization=employee?.org_id??orgId;
   const details=caseFileEnabled()?await caseFileDetails(db,employee?data:{service:data.service,serviceId:data.serviceId}):null;
   const title=str(data.title,"case title",160),service=details?.service??str(data.service,"immigration service",150),market=country(data.country);
@@ -279,7 +310,7 @@ async function newCase(db:Db, customer:CaseCustomer, data:Record<string,unknown>
       VALUES(?,?,?,'Client',?,?,?,?)`,id(),organization,caseId,customerId,customer.name,reason,at);
   }
   await recordCaseEvent(db,row,employee?"Staff opened a case":"Client submitted a case",employee?{employeeId:employee.id}:{customerId});
-  if(!customer.case_intake_pending_at)await caseNotice(db,row,"case","Case received","Your immigration case has been received.",caseId+":received");
+  if(notifyApplicant&&!customer.case_intake_pending_at)await caseNotice(db,row,"case","Case received","Your immigration case has been received.",caseId+":received");
   if(employee&&row.assigned_employee_id){
     await recordCaseEvent(db,row,"Case representative assigned",{employeeId:employee.id});
     await notifyCaseStaff(db,row,"Client case assigned","Open your casework queue to review the assignment.",caseId+":assigned");
@@ -300,7 +331,7 @@ async function assertCommunication(db:Db,row:ClientCase) {
   if (!row.communication_enabled || row.client_status==="Closed" || !active) return fail(409,"Messaging requires an active representative and an open communication channel.");
 }
 
-async function registerCaseApplicant(db:Db,actor:Actor,data:Record<string,unknown>) {
+async function registerCaseApplicantAccount(db:Db,data:Record<string,unknown>) {
   str(data.serviceId,"Walshken service",100);
   const mailbox=email(data.email),name=str(data.name,"legal applicant name",100),pending=now();
   const lockedPassword=await passwordHash(randomBytes(48).toString("base64url"));
@@ -308,7 +339,59 @@ async function registerCaseApplicant(db:Db,actor:Actor,data:Record<string,unknow
     VALUES(?,?,?,?,?) ON CONFLICT(email) DO NOTHING RETURNING id,name,email,case_intake_pending_at`,id(),name,mailbox,lockedPassword,pending);
   if(!account)return fail(409,"An applicant with this email already exists. Add the case from their existing registration.");
   await saveClientIntakePhone(db,account.id,data.phone);
-  return newCase(db,account,data,actor);
+  return account;
+}
+
+async function staffCaseInquiryAction(db: Db, actor: Actor, action: string, data: Record<string,unknown>) {
+  requireCaseInquiryIntake(actor);
+  const source=str(data.inquiry,"website enquiry",80);
+  const reference=action==="enquiry-attach"?str(data.reference,"case reference",80).toUpperCase():null;
+  const inquiry=await one<WebsiteInquiry>(db,"SELECT * FROM inquiries WHERE id=? AND kind='inquiry' FOR UPDATE",source);
+  if(!inquiry)return fail(404,"This website enquiry is unavailable.");
+  const saved=await one<{id:string;reference:string}>(db,`SELECT c.id,c.reference
+    FROM client_case_inquiries link JOIN client_cases c ON c.id=link.case_id AND c.org_id=link.org_id
+    WHERE link.org_id=? AND link.inquiry_id=?`,actor.org_id,source);
+  if(saved){
+    if(reference&&reference!==saved.reference)return fail(409,"This enquiry is already linked to another case.");
+    return json({ok:true,...saved,message:"This enquiry is already linked to the case."});
+  }
+  if(!inquiry.customer_id&&data.confirmOwnership!==true){
+    return fail(400,"Confirm you have checked the contact's identity before linking a public enquiry.");
+  }
+
+  const mailbox=inquiry.customer_id?null:email(inquiry.email);
+  const account=await one<CaseCustomer>(db,`SELECT id,name,email,case_intake_pending_at,email_verified_at,suspended_at
+    FROM customers WHERE ${inquiry.customer_id?"id":"email"}=? FOR UPDATE`,inquiry.customer_id??mailbox);
+  if(inquiry.customer_id&&!account)return fail(404,"The original applicant account is unavailable.");
+  if(account?.suspended_at||(!inquiry.customer_id&&account&&!account.email_verified_at&&!account.case_intake_pending_at)){
+    return fail(409,"This applicant account must be active or awaiting case-intake verification.");
+  }
+
+  let target: {id:string;reference:string;customer_id:string};
+  if(reference){
+    if(!account)return fail(409,"Open a case for the enquiry before linking it.");
+    const row=await one<ClientCase>(db,`SELECT * FROM client_cases
+      WHERE org_id=? AND reference=? AND customer_id=? FOR UPDATE`,actor.org_id,reference,account.id);
+    if(!row)return fail(404,"This case is unavailable for the applicant on this enquiry.");
+    assertCaseFileOpen(row);
+    target=row;
+  }else{
+    const caseData={
+      title:data.title,serviceId:str(data.serviceId,"Walshken service",100),
+      country:data.country,applicationType:data.applicationType,priority:data.priority,
+    };
+    const applicant=account??await registerCaseApplicantAccount(db,{...caseData,name:data.name,email:mailbox});
+    const created=await newCase(db,applicant,caseData,actor,false);
+    const {id:caseId,reference:caseReference}=await created.json();
+    target={id:caseId,reference:caseReference,customer_id:applicant.id};
+  }
+  const linkedAt=now();
+  await run(db,`INSERT INTO client_case_inquiries(inquiry_id,org_id,case_id,customer_id,linked_by,linked_at)
+    VALUES(?,?,?,?,?,?)`,source,actor.org_id,target.id,target.customer_id,actor.id,linkedAt);
+  if(reference)await run(db,"UPDATE client_cases SET updated_at=?,revision=revision+1 WHERE org_id=? AND id=?",linkedAt,actor.org_id,target.id);
+  await recordCaseEvent(db,{id:target.id,org_id:actor.org_id},"Website enquiry linked",{employeeId:actor.id});
+  await audit(db,actor,"Website enquiry linked to case","client_case",target.id).run();
+  return json({ok:true,id:target.id,reference:target.reference,message:"Website enquiry linked to the case."},reference?200:201);
 }
 
 async function updateCaseTeam(db:Db,actor:Actor,row:ClientCase,action:string,data:Record<string,unknown>,at:string) {
@@ -361,11 +444,12 @@ export async function staffCaseAction(db:Db,actor:Actor,action:string,data:Recor
   requireStaff(actor);
   await throttle(db,"staff-client-case:"+actor.id,90,60_000);
   const response=await db.transaction(async tx=>{
+    if(action==="enquiry-create"||action==="enquiry-attach")return staffCaseInquiryAction(tx,actor,action,data);
     if (action==="create"||action==="create-applicant") {
       if (!canSuper(actor)) return fail(403,"Organization case administration is required to open a case from the registration queue.");
       if(action==="create-applicant"){
         if(!caseFileEnabled())return fail(404,"Staff applicant intake is unavailable.");
-        return registerCaseApplicant(tx,actor,data);
+        return newCase(tx,await registerCaseApplicantAccount(tx,data),data,actor);
       }
       const account=await one<CaseCustomer>(tx,`SELECT id,name,email${caseFileEnabled()?",case_intake_pending_at":""}
         FROM customers WHERE id=?`,str(data.customer,"client account",80));

@@ -50,6 +50,38 @@ export async function checkoutMode(db:Db) {
   }
 }
 
+export type StripeIntegrationSetup={
+  mode:"sandbox"|"live"|"unconfigured";
+  preview:boolean;
+  webhookUrl:string;
+  events:readonly string[];
+  lastVerifiedAt:string|null;
+};
+
+export async function stripeIntegrationSetup(db:Db,organization:string):Promise<StripeIntegrationSetup> {
+  const preview=process.env.VERCEL_ENV==="preview";
+  const branchHost=process.env.VERCEL_BRANCH_URL||process.env.VERCEL_URL;
+  const origin=preview?(branchHost?`https://${branchHost}`:null)
+    :process.env.WALSHKEN_CLIENT_ORIGIN??process.env.WALSHKEN_STAFF_EMAIL_ORIGIN;
+  const webhookPath="/api/client-finance/stripe";
+  let webhookUrl=webhookPath;
+  if(origin) {
+    try {
+      const parsed=new URL(origin);
+      if(parsed.protocol==="https:"&&!parsed.username&&!parsed.password)webhookUrl=parsed.origin+webhookPath;
+    } catch {
+      // A relative path lets the administrator identify the endpoint without showing invalid configuration.
+    }
+  }
+  const mode=await checkoutMode(db);
+  const last=mode==="unconfigured"?null:await one<{received_at:string}>(db,`SELECT e.received_at
+    FROM client_payment_events e JOIN client_payments p ON p.id=e.payment_id AND p.org_id=e.org_id
+    WHERE e.org_id=? AND e.provider='stripe' AND p.sandbox=?
+      AND e.received_at>=COALESCE((SELECT updated_at FROM integrations WHERE id='stripe'),'')
+    ORDER BY e.received_at DESC LIMIT 1`,organization,mode==="sandbox");
+  return {mode,preview,webhookUrl,events:checkoutEvents,lastVerifiedAt:last?.received_at??null};
+}
+
 function checkoutOrigin(request:Request) {
   const previewOrigins=[process.env.VERCEL_URL,process.env.VERCEL_BRANCH_URL].filter(Boolean).map(host=>"https://"+host);
   const caller=request.headers.get("origin");

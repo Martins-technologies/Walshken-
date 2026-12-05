@@ -109,6 +109,10 @@ const staffTimeline = `
     WHERE a.event NOT IN ('Staff opened a case','Client submitted a case','Case closed','Case reopened',
       'Application filing recorded','Application update recorded','Application information request recorded','Application decision recorded')
   UNION ALL
+  SELECT 'inquiry:'||i.id,'Case','Website enquiry received','Enquiry '||upper(left(i.id,8)),i.created_at,NULL,'Staff'
+    FROM client_case_inquiries link JOIN target c ON (link.org_id,link.case_id)=(c.org_id,c.id)
+    JOIN inquiries i ON i.id=link.inquiry_id
+  UNION ALL
   SELECT 'doc-audit:'||a.id,'Documents','Document '||lower(a.action),d.category,a.occurred_at,
     CASE WHEN a.staff_id IS NULL THEN p.name ELSE e.name END,
     CASE WHEN d.applicant_visible AND a.action IN ('Uploaded','Replaced') THEN 'Client' ELSE 'Staff' END

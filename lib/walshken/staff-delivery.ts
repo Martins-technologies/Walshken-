@@ -4,6 +4,7 @@ import {quarantinedUpload} from "./upload-quarantine";
 import { createHash } from "node:crypto";
 import { audit, decryptSettings, fail, one, type Actor,type Db } from "./server";
 import { staffReadinessEnabled } from "./staff-permissions";
+import { resendSettings } from "./resend-settings";
 
 type ScannerSettings = { endpoint: string; apiKey: string };
 
@@ -56,22 +57,15 @@ export async function scanBytes(db:Db,bytes:Buffer):Promise<'clean'|'infected'> 
   return "clean";
 }
 
-type EmailSettings = { apiKey:string; from:string };
 export async function sendAccessCode(db: Db, to: string, code: string, invitationId: string, site: string) {
-  const row = await one<{configuration:string}>(db,"SELECT configuration FROM integrations WHERE id='resend' AND enabled=1");
-  if (!row) return "disconnected" as const;
-  const settings = await decryptSettings("resend",row.configuration) as EmailSettings;
+  const settings = await resendSettings(db).catch(()=>null);
+  if (!settings) return "disconnected" as const;
   const response = await fetch("https://api.resend.com/emails",{
     method:"POST",headers:{Authorization:`Bearer ${settings.apiKey}`,"Content-Type":"application/json","Idempotency-Key":`staff-access/${invitationId}`},
     body:JSON.stringify({from:settings.from,to:[to],subject:"Your Walshken staff access code",
       text:`Open ${site}/staff and select “I have an activation or admin reset code.” Use this code within 48 hours: ${code}.`}),
     redirect:"error",signal:AbortSignal.timeout(10_000),cache:"no-store",
   }).catch(()=>null);
-  return response?.ok ? "sent" as const : "failed" as const;
-}
-
-export function validateEmailSettings(settings: EmailSettings) {
-  if (!/^re_[A-Za-z0-9_-]{10,200}$/.test(settings.apiKey) || !/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(settings.from)) {
-    return fail(400,"Provide a Resend API key and a verified sender email address.");
-  }
+  const receipt = response?.ok ? await response.json().catch(()=>null) : null;
+  return typeof receipt?.id==="string" && receipt.id ? "sent" as const : "failed" as const;
 }

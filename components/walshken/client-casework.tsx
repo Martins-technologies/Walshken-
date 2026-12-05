@@ -16,6 +16,7 @@ import { ClientCompanyControls } from "./client-company-controls";
 import { CaseFileOverviewPanel } from "./case-file-overview";
 import { StaffCaseFollowups, StaffCaseFollowupSettings } from "./case-file-followups";
 import { CaseLifecycle, CaseTeam, CaseWorkflowSettings } from "./client-case-lifecycle";
+import { CaseInquirySources, WebsiteCaseInquiries, type CaseInquirySource } from "./client-case-inquiries";
 import { dateText, Empty, FieldInput, Status, type Field } from "./ui";
 import styles from "./client-casework.module.css";
 
@@ -35,7 +36,7 @@ type History = {id:string; event:string; created_at:string; actor:string|null};
 type PrivacyRequest = {id:string; type:string; reason:string; status:string; revision:number; public_response:string|null; customer_name:string; reference:string|null; created_at:string};
 type LegalHold = {id:string; customer_name:string; reference:string|null; reason:string; created_at:string; created_by:string; released_at:string|null};
 type PrivacyData = {privacyPolicy:{id:string; notice:string; reference:string; retention_days:number; published_at:string}|null; privacyRequests:PrivacyRequest[];legalHolds:LegalHold[];viewer:string};
-type DetailData = {case:CaseRow;customer:Registration;employees:(Registration&{employee_no:string})[];assignments:Assignment[];notes:Entry[];requests:Requirement[];updates:Update[];messages:Entry[];events:History[];canManage:boolean;canPrivacy:boolean;viewer:string;caseFileEnabled?:boolean;caseServices?:CaseService[];canViewFinance?:boolean};
+type DetailData = {case:CaseRow;customer:Registration;employees:(Registration&{employee_no:string})[];assignments:Assignment[];notes:Entry[];requests:Requirement[];updates:Update[];messages:Entry[];events:History[];canManage:boolean;canPrivacy:boolean;viewer:string;caseFileEnabled?:boolean;caseServices?:CaseService[];canViewFinance?:boolean;websiteInquiries?:CaseInquirySource[]};
 type Registry = {cases:CaseRow[];registrations:Registration[];canCreate:boolean;caseFileEnabled?:boolean;caseServices?:CaseService[];caseEmployees?:{id:string;name:string;employee_no:string}[];moreCases?:boolean;moreRegistrations?:boolean};
 type Action = (action:string, payload:Record<string,unknown>)=>Promise<boolean>;
 
@@ -247,12 +248,14 @@ function CaseDetails({data,submit,refresh,version}:{data:DetailData;submit:Actio
       </section>
     </div>}
     {enhanced&&tab==="administration"&&<CaseTeam caseId={row.id} revision={row.revision} onChanged={refresh}/>}
+    {tab==="activity"&&data.websiteInquiries&&<CaseInquirySources sources={data.websiteInquiries}/>}
     {(!enhanced||tab==="finance")&&<StaffClientFinance caseId={row.id}/>}
   </div>;
 }
 
 export function ClientCasework() {
   const [target,setTarget]=useState("");
+  const [selectedInquiry,setSelectedInquiry]=useState("");
   const [query,setQuery]=useState("");
   const [find,setFind]=useState("");
   const [tab,setTab]=useState(()=>{
@@ -270,7 +273,12 @@ export function ClientCasework() {
   const [loading,setLoading]=useState(true);
   const refresh=()=>setVersion(current=>current+1);
   useEffect(()=>{
-    const read=()=>setTarget(new URLSearchParams(window.location.search).get("case")??"");
+    const read=()=>{
+      const parameters=new URLSearchParams(window.location.search);
+      setTarget(parameters.get("case")??"");
+      setSelectedInquiry(parameters.get("enquiry")??"");
+      if(parameters.has("enquiry"))setTab("enquiries");
+    };
     read();window.addEventListener("popstate",read);
     return ()=>window.removeEventListener("popstate",read);
   },[]);
@@ -313,6 +321,7 @@ export function ClientCasework() {
         <button type="button" aria-pressed={tab==="calls"} onClick={()=>setTab("calls")}>Client calls</button>
         <button type="button" aria-pressed={tab==="office"} onClick={()=>setTab("office")}>Office inbox</button>
         {registry?.canCreate&&<><button type="button" aria-pressed={tab==="registrations"} onClick={()=>setTab("registrations")}>Client registrations</button>
+          {registry.caseFileEnabled&&<button type="button" aria-pressed={tab==="enquiries"} onClick={()=>{setSelectedInquiry("");setTab("enquiries");}}>Website enquiries</button>}
           <button type="button" aria-pressed={tab==="privacy"} onClick={()=>setTab("privacy")}>Privacy and retention</button>
           <button type="button" aria-pressed={tab==="feedback"} onClick={()=>setTab("feedback")}>Feedback & complaints</button>
           <button type="button" aria-pressed={tab==="settings"} onClick={()=>setTab("settings")}>Portal settings</button></>}
@@ -356,6 +365,8 @@ export function ClientCasework() {
             onClick={()=>setPages(previous=>({...previous,[tab]:previous[tab]+1}))}>Next</button>
         </nav>}
       {tab==="office"&&<StaffOfficeInbox/>}
+      {tab==="enquiries"&&registry?.canCreate&&registry.caseFileEnabled&&
+        <WebsiteCaseInquiries key={selectedInquiry} initialInquiry={selectedInquiry} openCase={open}/>}
       {tab==="feedback"&&registry?.canCreate&&<StaffClientFeedback/>}
       {tab==="settings"&&registry?.canCreate&&<><ClientLanguagePolicy/>{registry.caseFileEnabled&&<><CaseWorkflowSettings/><StaffCaseFollowupSettings/></>}</>}
       {tab==="privacy"&&privacy&&<CasePrivacy data={privacy} submit={submit}/>}

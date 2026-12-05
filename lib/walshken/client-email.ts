@@ -1,20 +1,11 @@
-import {decryptSettings,fail,one,type Db} from "./server";
-import {validateEmailSettings} from "./staff-delivery";
+import {fail,id,type Db} from "./server";
+import {resendPortalOrigin,resendSettings,type ResendSettings} from "./resend-settings";
 import {workspaceDatabase} from "./database";
 
 export type ClientEmailSender = {apiKey: string; from: string};
 
-export async function clientEmailSender(db: Db) {
-  const preview = process.env.VERCEL_ENV === "preview" || process.env.NODE_ENV === "test";
-  const namedKey = preview ? process.env.WALSHKEN_CLIENT_RESEND_API_KEY : undefined;
-  const namedFrom = preview ? process.env.WALSHKEN_CLIENT_RESEND_FROM : undefined;
-  const integration = namedKey || namedFrom ? null
-    : await one<{configuration: string}>(db, "SELECT configuration FROM integrations WHERE id='resend' AND enabled=1");
-  const settings = namedKey || namedFrom ? {apiKey: namedKey ?? "", from: namedFrom ?? ""}
-    : integration ? await decryptSettings("resend", integration.configuration) as ClientEmailSender : null;
-  if (!settings) return null;
-  validateEmailSettings(settings);
-  return settings;
+export function clientEmailSender(db: Db) {
+  return resendSettings(db,true);
 }
 
 export async function clientEmailAvailable() {
@@ -24,15 +15,7 @@ export async function clientEmailAvailable() {
 }
 
 export function clientEmailOrigin() {
-  const preview = process.env.VERCEL_ENV === "preview";
-  const branch = process.env.VERCEL_BRANCH_URL || process.env.VERCEL_URL;
-  const configured = preview ? branch && `https://${branch}` : process.env.WALSHKEN_CLIENT_EMAIL_ORIGIN || process.env.WALSHKEN_STAFF_EMAIL_ORIGIN;
-  if (!configured) return null;
-  try {
-    const url = new URL(configured);
-    if (url.protocol === "https:" && !url.username && !url.password && (!preview || url.hostname.endsWith(".vercel.app"))) return url.origin;
-  } catch { /* Use the configured portal from the existing browser tab. */ }
-  return null;
+  return resendPortalOrigin("client");
 }
 
 export async function requireClientEmailSender(db: Db) {
@@ -53,4 +36,11 @@ export async function sendClientEmail(sender: ClientEmailSender, recipient: stri
   const result = response?.ok ? await response.json().catch(() => null) : null;
   const receipt = typeof result?.id === "string" && /^[A-Za-z0-9_-]{1,200}$/.test(result.id) ? result.id as string : null;
   return {receipt, retryable: !response || response.ok || response.status === 408 || response.status === 409 || response.status === 429 || response.status >= 500};
+}
+
+export async function verifyResendConnection(sender: ResendSettings) {
+  const result = await sendClientEmail(sender,"delivered@resend.dev",{
+    subject:"Walshken email connection test",text:"Walshken is verifying its saved sender using Resend's test address.",
+  },"walshken-resend-test/"+id());
+  if (!result.receipt) return fail(502,"Resend did not accept the test. Check the API key, verified sender and provider limits.");
 }

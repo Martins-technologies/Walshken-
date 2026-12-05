@@ -26,8 +26,10 @@ import { meetingViews, meetings } from "./meetings";
 import { meetingInvitesEnabled } from "./meeting-invitations";
 import { adminNav, staffNav } from "./catalog";
 import { messageViews, teamOptions } from "./collaboration";
-import { clientPortalEnabled } from "./client-feature";
-import { all, canManage, canPayroll, canSuper, fail, json, loadCatalog, needsStaffMfa, now, one, requireStaff, requireSuper, scope, staffMfaRequired, type Actor, type Db, type Row } from "./server";
+import { caseFileEnabled, clientPortalEnabled } from "./client-feature";
+import { stripeIntegrationSetup } from "./client-finance-payments";
+import { reminderSchedulerContext } from "./reminder-scheduler";
+import { all, canManage, canPayroll, canSuper, fail, json, loadCatalog, needsStaffMfa, now, one, orgId, requireStaff, requireSuper, scope, staffMfaRequired, type Actor, type Db, type Row } from "./server";
 import { localDate, timeRows } from "./work";
 
 const known = new Set<string>([...staffNav.flatMap((group)=>group.items.map((item)=>item[0])),...adminNav.map((item)=>item[0])]);
@@ -195,7 +197,7 @@ export async function view(db:Db,actor:Actor,section:string,params:URLSearchPara
       const sensitive=actionScope(actor,'people.sensitive'),permitted=await all<{id:string}>(db,`SELECT e.id FROM employees e WHERE e.org_id=? AND (${sensitive.sql})`,actor.org_id,...sensitive.args),ids=new Set(permitted.map(r=>r.id));
       for(const row of rows)if(!ids.has(String(row.id)))for(const key of ['phone','hire_date','contract_start','employment_end','expected_hours','break_policy','leave_days','holiday_days','work_schedule','holiday_calendar'])delete row[key];
     }
-    return json({rows,units,staff,personnelControls:staffReadinessEnabled() && !canSuper(actor),readiness:staffReadinessEnabled(),registry:{query,page,pages,total}});
+    return json({rows,units,staff,personnelControls:staffReadinessEnabled() && !canSuper(actor),readiness:staffReadinessEnabled(),employeeAccessEmail:canSuper(actor)&&(staffReadinessEnabled()||clientPortalEnabled()),registry:{query,page,pages,total}});
   }
   if(section==="departments") return json({readiness:staffReadinessEnabled(),rows:await all(db,"SELECT id,kind,name,country,region,time_zone FROM units WHERE org_id=? ORDER BY kind,name",actor.org_id),
     ...(managementTeamsEnabled()?await organizationMembershipData(db,actor):{})});
@@ -212,12 +214,19 @@ export async function view(db:Db,actor:Actor,section:string,params:URLSearchPara
   if(section==="website"||section==="countries"){
     requireSuper(actor);
     return json({catalog:await loadCatalog(),
+      canLinkWebsiteEnquiries:section==="website"&&caseFileEnabled()&&actor.org_id===orgId,
       rows:await all(db,"SELECT id,name,description,icon,sort,archived FROM services ORDER BY sort,id"),
       availability:await all(db,"SELECT country,service_id,enabled,destination FROM availability ORDER BY country,service_id"),
       inquiries:section==="website"?await all(db,"SELECT id,kind,name,email,country,service,message,created_at,status,customer_update,CASE WHEN customer_id IS NOT NULL THEN 1 ELSE 0 END AS customer_request FROM inquiries ORDER BY created_at DESC LIMIT 120"):[],
     });
   }
-  if(section==="integrations") return json({clientBilling:clientPortalEnabled(),readiness:staffReadinessEnabled(),meetingInviteEmail:meetingInvitesEnabled(),calculatorId:calculatorIntegrationId(),documentStorageEnabled:documentsEnabled(),documentBucket:documentsEnabled()?process.env.WALSHKEN_DOCUMENT_BUCKET:undefined,rows:await integrationStatuses(db,actor.org_id),secureStorage:Boolean(process.env.WALSHKEN_INTEGRATION_KEY||process.env.WALSHKEN_INTEGRATION_KEY_V2),encryptionMigrationReady:Boolean(process.env.WALSHKEN_ALLOW_LEGACY_MIGRATION==="1"&&process.env.WALSHKEN_INTEGRATION_KEY&&process.env.WALSHKEN_INTEGRATION_KEY_V2)});
+  if(section==="integrations") {
+    const clientBilling=clientPortalEnabled();
+    const [rows,stripeSetup]=await Promise.all([
+      integrationStatuses(db,actor.org_id),clientBilling?stripeIntegrationSetup(db,actor.org_id):undefined,
+    ]);
+    return json({clientBilling,stripeSetup,previewReminderScheduler:Boolean(reminderSchedulerContext()),readiness:staffReadinessEnabled(),meetingInviteEmail:meetingInvitesEnabled(),calculatorId:calculatorIntegrationId(),documentStorageEnabled:documentsEnabled(),documentBucket:documentsEnabled()?process.env.WALSHKEN_DOCUMENT_BUCKET:undefined,rows,secureStorage:Boolean(process.env.WALSHKEN_INTEGRATION_KEY||process.env.WALSHKEN_INTEGRATION_KEY_V2),encryptionMigrationReady:Boolean(process.env.WALSHKEN_ALLOW_LEGACY_MIGRATION==="1"&&process.env.WALSHKEN_INTEGRATION_KEY&&process.env.WALSHKEN_INTEGRATION_KEY_V2)});
+  }
   if(section==="reports"){
     const scoped=scope(actor);
     const today=localDate(now(),actor.time_zone);

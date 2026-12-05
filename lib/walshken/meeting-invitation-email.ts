@@ -1,10 +1,9 @@
 import {createHash} from "node:crypto";
 import {after} from "next/server";
 import {meetingGuestLink, meetingInvitesEnabled} from "./meeting-invitations";
-import {decryptSettings, id, notify, now, one, orgId, run, type Db} from "./server";
-import {validateEmailSettings} from "./staff-delivery";
+import {id, notify, now, one, orgId, run, type Db} from "./server";
+import {resendSettings,type ResendSettings} from "./resend-settings";
 
-type Sender={apiKey:string;from:string};
 type Job={
   id:string; org_id:string; guest_id:string; meeting_id:string; event_type:"Invitation"|"Reminder"|"Rescheduled"|"Cancelled";
   meeting_revision:number; attempts:number; first_attempt_at:string|null; lease_token:string;
@@ -17,17 +16,9 @@ type MessageSource={
 };
 const sha=(value:string)=>createHash("sha256").update(value).digest("hex");
 
-async function sender(db:Db):Promise<Sender|null> {
-  const integration=await one<{configuration:string}>(db,"SELECT configuration FROM integrations WHERE id='resend' AND enabled=1");
-  if (!integration) return null;
-  const settings=await decryptSettings("resend",integration.configuration) as Sender;
-  validateEmailSettings(settings);
-  return settings;
-}
-
 export async function meetingInvitationEmailConfigured(db:Db) {
   if (!meetingInvitesEnabled()) return false;
-  try { return !!await sender(db); } catch { return false; }
+  try { return !!await resendSettings(db); } catch { return false; }
 }
 
 async function claim(db:Db,scope?:{meeting:string;org:string}) {
@@ -69,8 +60,8 @@ function makePayload(job:Job,m:MessageSource,from:string) {
 export async function processMeetingInvitationEmails(db:Db,budgetMs=11_000,scope?:{meeting:string;org:string}) {
   const result={provider:"disabled",processed:0,sent:0,retry:0,failed:0,superseded:0};
   if (!meetingInvitesEnabled() || budgetMs<1000) return result;
-  let settings:Sender|null;
-  try { settings=await sender(db); } catch {result.provider="configuration_error";return result;}
+  let settings:ResendSettings|null;
+  try { settings=await resendSettings(db); } catch {result.provider="configuration_error";return result;}
   if (!settings) { result.provider="disconnected";return result; }
   result.provider="configured";
   const deadline=Date.now()+Math.min(20_000,budgetMs),transport=sha(settings.apiKey);

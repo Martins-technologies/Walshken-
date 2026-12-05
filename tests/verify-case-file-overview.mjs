@@ -3,7 +3,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { PGlite } from "@electric-sql/pglite";
 import { PDFDocument, StandardFonts } from "pdf-lib";
 import { GET as caseFile } from "../app/api/client-case-file/route.ts";
-import { POST as casework } from "../app/api/client-casework/route.ts";
+import { GET as caseworkRead, POST as casework } from "../app/api/client-casework/route.ts";
 import { GET as lifecycleRead, POST as lifecycleWrite } from "../app/api/client-case-lifecycle/route.ts";
 import { POST as submitCase } from "../app/api/client-cases/route.ts";
 import { GET as documentRead, POST as documentWrite } from "../app/api/client-documents/[action]/route.ts";
@@ -118,6 +118,69 @@ try {
   const other = await json(submitCase,"/api/client-cases",otherApplicant,201,{
     action:"submit",title:"Unrelated applicant's case",service:"Immigration",country:"CA",requestId:randomUUID(),
   });
+  const websiteTime="2026-10-21T14:30:00.000Z";
+  const websiteMessage="Private background from the original website enquiry.";
+  const registeredEmail=applicant.id+"@client.example.test";
+  const publicEnquiry=randomUUID(),registeredEnquiry=randomUUID(),newEnquiry=randomUUID(),interest=randomUUID();
+  const newEmail=newEnquiry+"@client.example.test";
+  await query(`INSERT INTO inquiries(id,kind,name,email,country,service,message,customer_id,created_at,status)
+    VALUES(?,'inquiry','Earlier website contact',?,'CA','qa-assigned-immigration',?,NULL,?,'In review'),
+          (?,'inquiry','Registered client request','older-mailbox@example.test','CA','qa-assigned-immigration',?,?,?,'Received'),
+          (?,'inquiry','New website contact',?,'CA','qa-assigned-immigration',?,NULL,?,'Received'),
+          (?,'interest',NULL,?,'CA','qa-assigned-immigration',NULL,NULL,?,'Received')`,
+    publicEnquiry,registeredEmail,websiteMessage,websiteTime,
+    registeredEnquiry,websiteMessage,applicant.id,websiteTime,
+    newEnquiry,newEmail,websiteMessage,websiteTime,interest,newEmail,websiteTime).run();
+
+  const enquiryView="/api/client-casework?view=enquiries";
+  await json(caseworkRead,enquiryView,applicant,401);
+  await json(caseworkRead,enquiryView,outsider,403);
+  const queue=await json(caseworkRead,enquiryView+"&q=Earlier%20website",admin,200);
+  assert.deepEqual(queue.rows.map(row=>row.id),[publicEnquiry]);
+  assert.equal(queue.rows[0].message,websiteMessage);
+  assert.equal(queue.rows[0].account_exists,true);
+  const enqueue=(actor,body,status=200)=>json(casework,"/api/client-casework",actor,status,body);
+  await enqueue(outsider,{action:"enquiry-attach",inquiry:registeredEnquiry,reference:first.reference},403);
+  await enqueue(admin,{action:"enquiry-attach",inquiry:registeredEnquiry,reference:other.reference},404);
+  await enqueue(admin,{action:"enquiry-attach",inquiry:publicEnquiry,reference:first.reference},400);
+  await enqueue(admin,{action:"enquiry-attach",inquiry:publicEnquiry,reference:other.reference,confirmOwnership:true},404);
+  await enqueue(admin,{action:"enquiry-attach",inquiry:interest,reference:first.reference,confirmOwnership:true},404);
+  assert.equal((await enqueue(admin,{action:"enquiry-attach",inquiry:registeredEnquiry,reference:first.reference})).id,caseId);
+  assert.equal((await enqueue(admin,{action:"enquiry-attach",inquiry:publicEnquiry,reference:first.reference,confirmOwnership:true})).id,caseId);
+  assert.equal((await enqueue(admin,{action:"enquiry-attach",inquiry:publicEnquiry,reference:first.reference,confirmOwnership:true})).id,caseId);
+  await enqueue(admin,{action:"enquiry-attach",inquiry:publicEnquiry,reference:other.reference,confirmOwnership:true},409);
+  assert.equal((await query(`SELECT count(*)::int AS total FROM client_case_inquiries WHERE case_id=?`,caseId).first()).total,2);
+  assert.equal((await query(`SELECT count(*)::int AS total FROM client_case_events WHERE case_id=? AND event='Website enquiry linked'`,caseId).first()).total,2);
+  assert.deepEqual(await query("SELECT message,created_at,status,customer_id FROM inquiries WHERE id=?",publicEnquiry).first(),
+    {message:websiteMessage,created_at:websiteTime,status:"In review",customer_id:null});
+  const enquiryDetail=await json(caseworkRead,enquiryView+"&inquiry="+publicEnquiry,admin,200);
+  assert.equal(enquiryDetail.rows[0].case_reference,first.reference);
+  const staffCase=await json(caseworkRead,"/api/client-casework?case="+caseId,admin,200);
+  assert.equal(staffCase.websiteInquiries.length,2);
+  assert.equal(staffCase.websiteInquiries[0].message,websiteMessage);
+  const staffTimeline=(await overview(caseId,admin,"staff")).timeline.events;
+  assert(staffTimeline.some(row=>row.title==="Website enquiry received"&&row.occurred_at===websiteTime));
+  const applicantTimeline=(await overview(caseId,applicant,"client")).timeline.events;
+  assert(!JSON.stringify(applicantTimeline).includes(websiteMessage));
+  assert(!applicantTimeline.some(row=>row.title==="Website enquiry received"||row.title==="Website enquiry linked"));
+
+  const intake={action:"enquiry-create",inquiry:newEnquiry,title:"Website consultation case",
+    name:"New applicant",email:"requested-override@example.test",serviceId:"qa-assigned-immigration",country:"CA",confirmOwnership:true};
+  const opened=await enqueue(admin,intake,201);
+  assert.equal((await enqueue(admin,intake)).id,opened.id);
+  const pending=await query(`SELECT a.email,a.case_intake_pending_at,a.email_verified_at
+    FROM client_cases c JOIN customers a ON a.id=c.customer_id WHERE c.id=?`,opened.id).first();
+  assert.equal(pending.email,newEmail);
+  assert(pending.case_intake_pending_at);
+  assert.equal(pending.email_verified_at,null);
+  await withClientDb(db,applicant.id,async tx=>{
+    assert.deepEqual((await tx.prepare("SELECT inquiry_id FROM client_case_inquiries WHERE case_id=?",[caseId]).all()).results,[]);
+  });
+  await assert.rejects(query(`INSERT INTO client_case_inquiries(inquiry_id,org_id,case_id,customer_id,linked_by,linked_at)
+    VALUES (?,'walshken',?,?,?,?)`,interest,other.id,otherApplicant.id,admin.id,now).run(),/does not belong/);
+  await assert.rejects(query("UPDATE client_case_inquiries SET case_id=? WHERE inquiry_id=?",other.id,publicEnquiry).run(),/permission denied|immutable/);
+  console.log("PASS website enquiries retain original messages, times and status with one case link, independent applicant intake, staff authority, and private RLS.");
+
   const caseChange = async (actor,action,data,expected=200) => {
     const { revision } = await query("SELECT revision FROM client_cases WHERE id=?",caseId).first();
     return json(casework,"/api/client-casework",actor,expected,{case:caseId,action,revision,...data});

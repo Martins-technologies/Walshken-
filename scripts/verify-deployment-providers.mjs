@@ -5,12 +5,18 @@ if (process.env.VERCEL_ENV === "preview" && process.env.WALSHKEN_CASE_FILE_ENABL
     const { database } = await import("../lib/walshken/server.ts");
     const scope = await database().prepare(`SELECT current_schema() AS schema_name, current_user AS login_name,
       to_regclass('client_case_filings') IS NOT NULL AS case_file_installed,
-      to_regclass('public.client_cases') IS NULL AS no_production_cases,
-      to_regclass('public.employees') IS NULL AS no_production_employees,
-      NOT has_schema_privilege(current_user,current_schema(),'CREATE') AS restricted_login`, []).first();
+      NOT has_schema_privilege(current_user,current_schema(),'CREATE') AS restricted_login,
+      NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_class relation
+        JOIN pg_catalog.pg_namespace namespace ON namespace.oid=relation.relnamespace
+        WHERE namespace.nspname IN ('public','auth','storage','net','cron','vault','walshken_private','walshken_role_qa')
+          AND relation.relkind IN ('r','p','v','m','f')
+          AND (has_table_privilege(current_user,relation.oid,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE')
+            OR has_any_column_privilege(current_user,relation.oid,'SELECT,INSERT,UPDATE,REFERENCES'))
+      ) AS isolated_grants`, []).first();
     if (scope?.schema_name !== schema || scope.login_name !== schema + "_runtime"
-      || !scope.case_file_installed || !scope.no_production_cases || !scope.no_production_employees
-      || !scope.restricted_login) throw Object.assign(new Error(), { code: "CASE_FILE_SCOPE_MISMATCH" });
+      || !scope.case_file_installed || !scope.restricted_login
+      || !scope.isolated_grants) throw Object.assign(new Error(), { code: "CASE_FILE_SCOPE_MISMATCH" });
     console.log("PASS case file Preview database isolation and schema");
   } catch (error) {
     const code = typeof error?.code === "string" && /^[A-Z0-9_]{3,40}$/.test(error.code) ? error.code : "DATABASE_CONNECTION";

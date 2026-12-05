@@ -1,5 +1,6 @@
 import {createHmac,timingSafeEqual} from "node:crypto";
 import {clientPortalEnabled} from "./client-feature";
+import {resendWebhookSecret} from "./resend-settings";
 import {fail,json,run,type Db} from "./server";
 
 const deliveryStates={
@@ -9,12 +10,12 @@ const deliveryStates={
 
 export async function recordClientEmailEvent(db:Db,request:Request){
   if(!clientPortalEnabled())return fail(404,"Client Portal is unavailable.");
-  const secret=process.env.WALSHKEN_CLIENT_RESEND_WEBHOOK_SECRET??"";
-  if(!/^whsec_[A-Za-z0-9+/=]+$/.test(secret))return fail(503,"The email events webhook is unconfigured.");
   const id=request.headers.get("svix-id")??"", signed=request.headers.get("svix-signature")??"", stamp=request.headers.get("svix-timestamp")??"";
-  if(!/^[A-Za-z0-9_-]{1,200}$/.test(id)||!/^\d{10}$/.test(stamp)||Math.abs(Date.now()/1000-Number(stamp))>300||signed.length>1300)return fail(401,"Email event signature is invalid.");
+  if(!/^[A-Za-z0-9_-]{1,200}$/.test(id)||!/^\d{10}$/.test(stamp)||Math.abs(Date.now()/1000-Number(stamp))>300||!signed||signed.length>1300)return fail(401,"Email event signature is invalid.");
   const advertised=Number(request.headers.get("content-length")??0);
   if(advertised>65536)return fail(413,"Email event exceeds its size limit.");
+  const secret=await resendWebhookSecret(db);
+  if(!secret)return fail(503,"The email events webhook is unconfigured.");
   const body=await request.text();
   if(Buffer.byteLength(body)>65536)return fail(413,"Email event exceeds its size limit.");
   const expected=createHmac("sha256",Buffer.from(secret.slice(6),"base64")).update(id+"."+stamp+"."+body).digest();

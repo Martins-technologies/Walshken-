@@ -5,6 +5,7 @@ const enterprise = { ...readiness, WALSHKEN_TEST_ENTERPRISE: "1", WALSHKEN_TEST_
 const suites = {
   "client-production-access": ["tests/verify-production-client-access.mjs"],
   "case-file-overview": ["tests/verify-case-file-overview.mjs"],
+  "case-file-preview-target": ["tests/verify-case-file-preview-target.mjs"],
   "client-security-phase-two": ["tests/verify-client-security-phase-two.mjs"],
   "client-communication": ["tests/verify-client-communication.mjs"],
   "client-journey": ["tests/verify-client-journey.mjs"],
@@ -20,6 +21,7 @@ const suites = {
   staff: ["tests/verify-staff.mjs"],
   "management-teams": ["tests/verify-staff.mjs", { WALSHKEN_TEST_MANAGEMENT_TEAMS: "1" }],
   "preview-maintenance-auth": ["tests/verify-preview-maintenance-auth.mjs"],
+  "preview-reminder-scheduler": ["tests/verify-preview-reminder-scheduler.mjs"],
   performance: ["tests/verify-staff-performance.mjs"],
   notifications: ["tests/verify-staff.mjs", { WALSHKEN_TEST_NOTIFICATIONS: "1" }],
   messages: ["tests/verify-messages.mjs"],

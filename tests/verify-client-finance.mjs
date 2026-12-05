@@ -6,6 +6,7 @@ import {join} from "node:path";
 import {GET as clientGet,POST as clientPost} from "../app/api/client-finance/route.ts";
 import {GET as staffGet,POST as staffPost} from "../app/api/client-finance/staff/route.ts";
 import {POST as webhookPost} from "../app/api/client-finance/stripe/route.ts";
+import {GET as workspaceGet,POST as workspacePost} from "../app/api/workspace/[...parts]/route.ts";
 import {workspaceDatabase} from "../lib/walshken/database.ts";
 import {withClientDb} from "../lib/walshken/client-feature.ts";
 
@@ -37,8 +38,10 @@ copyFileSync(join(repo,"public","payroll-font.ttf"),join(sandbox,"public","payro
 process.chdir(sandbox);
 Object.assign(process.env,{
  WALSHKEN_CLIENT_PORTAL_ENABLED:"1",WALSHKEN_REQUIRE_STAFF_MFA:"0",VERCEL_ENV:"preview",
- WALSHKEN_STRIPE_SECRET_KEY:"sk_test_"+randomBytes(24).toString("hex"),WALSHKEN_STRIPE_WEBHOOK_SECRET:"whsec_"+randomBytes(24).toString("hex"),
+ VERCEL_BRANCH_URL:"finance.walshken.test",VERCEL_URL:"individual-deployment.walshken.test",
+ WALSHKEN_INTEGRATION_KEY_V2:randomBytes(32).toString("base64"),
 });
+const savedStripe={provider:"stripe",enabled:"1",apiKey:"sk_test_"+randomBytes(24).toString("hex"),webhookSecret:"whsec_"+randomBytes(24).toString("hex")};
 const db=workspaceDatabase();
 const query=(sql,...params)=>db.prepare(sql,params);
 const site="https://finance.walshken.test",stamp=new Date().toISOString(),future=new Date(Date.now()+86_400_000).toISOString();
@@ -56,6 +59,16 @@ async function request(path,actor,body,expected=200,options={}){
 }
 const get=async(path,actor,expected=200)=>(await request(path,actor,null,expected)).json();
 const post=async(path,actor,body,expected=200)=>(await request(path,actor,body,expected)).json();
+async function integrationRequest(staffMember,settings,expected=200) {
+ const parts=settings?["integrations","save"]:["view","integrations"];
+ const handler=settings?workspacePost:workspaceGet;
+ const res=await handler(new Request(site+"/api/workspace/"+parts.join("/"),{
+  method:settings?"POST":"GET",headers:{Origin:site,Cookie:staffMember.cookie,"Content-Type":"application/json"},
+  body:settings?JSON.stringify(settings):undefined,
+ }),{params:Promise.resolve({parts})});
+ assert.equal(res.status,expected);
+ return res.json();
+}
 await query("INSERT INTO organizations(id,name,time_zone) VALUES('walshken','Walshken','UTC')").run();
 async function staff(role,name){
  const key=randomUUID(),email=key+"@staff.example.org",token=randomUUID()+randomUUID();
@@ -119,9 +132,15 @@ const invoicePdf=Buffer.from(await (await request("?kind=invoice&id="+invoice.id
 assert.equal(invoicePdf.subarray(0,5).toString(),"%PDF-");
 
 const actualFetch=globalThis.fetch;
-let sessionCounter=0,checkoutRequests=[];
+let sessionCounter=0,balanceChecks=0,checkoutRequests=[];
 globalThis.fetch=async(url,params)=>{
+ if(url==="https://api.stripe.com/v1/balance") {
+  assert.equal(params.headers.authorization,"Bearer "+savedStripe.apiKey);
+  balanceChecks++;
+  return Response.json({object:"balance",livemode:false});
+ }
  assert.equal(url,"https://api.stripe.com/v1/checkout/sessions");
+ assert.equal(params.headers.authorization,"Bearer "+savedStripe.apiKey);
  const form=params.body;
  assert.equal(new URL(form.get("success_url")).origin,site);
  assert.equal(form.get("line_items[0][price_data][unit_amount]"),"21525");
@@ -130,6 +149,21 @@ globalThis.fetch=async(url,params)=>{
  return Response.json({id:"cs_test_Session"+(++sessionCounter),url:"https://checkout.stripe.com/c/pay/test"+sessionCounter,expires_at:Math.floor(Date.now()/1000)+3600,livemode:false});
 };
 try {
+ await integrationRequest(assigned,undefined,403);
+ await integrationRequest(assigned,savedStripe,403);
+ const before=(await integrationRequest(seller)).stripeSetup;
+ assert.equal(before.mode,"unconfigured");
+ assert.equal(before.webhookUrl,site+"/api/client-finance/stripe","Webhook should use the stable branch URL");
+ assert.equal(before.events.length,4);
+ assert.equal(before.lastVerifiedAt,null);
+ await post("",owner,{action:"checkout",id:invoice.id},503);
+ await integrationRequest(seller,savedStripe);
+ assert.equal(balanceChecks,1,"Enabling the integration checks Stripe's API in the configured mode");
+ const configured=await integrationRequest(seller);
+ assert.equal(configured.stripeSetup.mode,"sandbox");
+ assert.equal(configured.stripeSetup.lastVerifiedAt,null,"An API key check cannot confirm webhook delivery");
+ assert(!JSON.stringify(configured).includes(savedStripe.apiKey));
+ assert(!JSON.stringify(configured).includes(savedStripe.webhookSecret));
  await post("",stranger,{action:"checkout",id:invoice.id},404);
  const first=await post("",owner,{action:"checkout",id:invoice.id});
  assert.match(first.url,/^https:\/\/checkout.stripe\.com/);
@@ -144,12 +178,13 @@ try {
    data:{object:{id:sessionId,object:"checkout.session",mode:"payment",livemode:false,payment_status:paymentStatus,currency:"cad",amount_total:invoice.total_minor,
       payment_intent:type.endsWith("expired")?null:"pi_Ref"+sessionId.at(-1),client_reference_id:payment.id,
       metadata:{walshken_payment_id:payment.id,walshken_invoice_id:invoice.id},...changes}}});
-  const tag=createHmac("sha256",process.env.WALSHKEN_STRIPE_WEBHOOK_SECRET).update(timestamp+"."+body).digest("hex");
+  const tag=createHmac("sha256",savedStripe.webhookSecret).update(timestamp+"."+body).digest("hex");
   return (await request("/stripe",null,body,expected,{headers:{"Stripe-Signature":`t=${timestamp},v1=${valid?tag:"0".repeat(64)}`}})).json();
  }
  await webhook(payment,"evt_NoSig","checkout.session.completed","cs_test_Session1","paid",400,{},undefined,false);
  await webhook(payment,"evt_Stale","checkout.session.completed","cs_test_Session1","paid",400,{},Math.floor(Date.now()/1000)-600);
  await webhook(payment,"evt_Mismatch","checkout.session.completed","cs_test_Session1","paid",400,{amount_total:123});
+ assert.equal((await integrationRequest(seller)).stripeSetup.lastVerifiedAt,null,"Rejected deliveries are not verification evidence");
  await webhook(payment,"evt_Failed","checkout.session.async_payment_failed","cs_test_Session1","unpaid");
  assert.equal((await get("",owner)).payments[0].status,"Failed");
  assert.equal((await get("",owner)).invoices[0].status,"Open");
@@ -172,7 +207,11 @@ try {
  await post("",owner,{action:"checkout",id:invoice.id},409);
  const notice=await query("SELECT count(*)::int AS count FROM client_notifications WHERE customer_id=? AND dedupe_key=?",owner.id,"payment-confirmed:"+next.id).first();
  assert.equal(notice.count,1,"Duplicate provider deliveries must not duplicate customer notification");
+ assert(Number.isFinite(Date.parse((await integrationRequest(seller)).stripeSetup.lastVerifiedAt)),"Dashboard should expose signed invoice webhook evidence");
+ await integrationRequest(seller,{...savedStripe,webhookSecret:"whsec_"+randomBytes(24).toString("hex")});
+ assert.equal((await integrationRequest(seller)).stripeSetup.lastVerifiedAt,null,"Signatures from before rotation do not verify the new endpoint");
 } finally { globalThis.fetch=actualFetch; }
+await query("DELETE FROM integrations WHERE id='stripe'").run();
 delete process.env.WALSHKEN_STRIPE_WEBHOOK_SECRET;
 assert.equal((await get("",owner)).checkoutMode,"unconfigured");
 process.env.WALSHKEN_STRIPE_WEBHOOK_SECRET="whsec_"+randomBytes(24).toString("hex");
@@ -183,7 +222,7 @@ process.env.VERCEL_ENV="production";
 process.env.WALSHKEN_STRIPE_SECRET_KEY="sk_test_"+randomBytes(24).toString("hex");
 assert.equal((await get("",owner)).checkoutMode,"unconfigured","Production must reject sandbox payments");
 process.env.VERCEL_ENV="preview";
-console.log("PASS authorized invoices, invoice PDF/totals, hosted checkout contract, signed webhooks, asynchronous payment, failed/replayed/out-of-order events, and private receipts");
+console.log("PASS encrypted Super Admin Stripe setup, sandbox activation, separate webhook verification, configuration rotation, hosted checkout, private receipts, and replay handling");
 
 const agreementDraft={caseId,action:"agreement-save",title:"Immigration services agreement",issuerName:"Walshken QA",
  terms:"This exact version defines approved company services.",undertakings:"Provide accurate records on request."};

@@ -10,7 +10,7 @@ const ledger = `${schema}.client_preview_migration_ledger`;
 const migrationDirectory = new URL("../../supabase/migrations/", import.meta.url);
 const restrictedRoles = ["anon", "authenticated", "service_role", "walshken_preview_app",
   "walshken_production_app", "walshken_review_app", "walshken_role_qa_runtime"];
-const productionSchemas = ["public", "auth", "storage", "net", "cron", "walshken_private", "walshken_role_qa"];
+const productionSchemas = ["public", "auth", "storage", "net", "cron", "vault", "walshken_private", "walshken_role_qa"];
 const privateTables = {
   client_case_team_members: ["ended_at", "ended_by"],
   client_case_filings: [],
@@ -26,6 +26,7 @@ const privateTables = {
   client_case_followup_events: [],
   client_case_followup_notices: [],
   client_case_followup_config: ["task_types", "priorities", "updated_by", "updated_at", "revision"],
+  client_case_inquiries: [],
 };
 const updateColumns = {
   client_cases: ["service_id", "application_type", "priority"],

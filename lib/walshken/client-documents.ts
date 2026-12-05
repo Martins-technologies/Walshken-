@@ -466,7 +466,7 @@ export async function maintainClientDocuments(db:Db,org:string) {
   return {staged,disposed,reminders};
 }
 
-async function sendDocumentExpiryReminders(db:Db,org:string) {
+export async function sendDocumentExpiryReminders(db:Db,org:string) {
   const today=now().slice(0,10);
   return db.transaction(async tx=>{
     const jobs=await all<{customer_id:string;case_id:string;dedupe:string;expired:boolean}>(tx,`SELECT d.customer_id,d.case_id,reminder.dedupe,

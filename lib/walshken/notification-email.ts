@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import { all, audit, decryptSettings, encryptSettings, fail, integer, json, now, one, orgId, run, type Actor, type Db } from "./server";
-import { validateEmailSettings } from "./staff-delivery";
+import { resendPortalOrigin,resendSettings,type ResendSettings } from "./resend-settings";
 
-export const notificationEmailEnabled = () => process.env.WALSHKEN_NOTIFICATION_EMAIL_ENABLED === "1";
+const notificationEmailEnabled = (settings?:ResendSettings|null) => process.env.WALSHKEN_NOTIFICATION_EMAIL_ENABLED === "1"
+  || (process.env.WALSHKEN_NOTIFICATION_EMAIL_ENABLED===undefined && settings?.staffNotifications==="1");
 type Preference = { enabled: number; revision: number };
 type Delivery = { id: string; employee_id: string; status: string; attempts: number; created_at: string; first_attempt_at: string | null; encrypted_payload: string | null; transport_key_hash: string | null; lease_token: string };
 type Recipient = { email: string; status: string; employment_status: string; enabled: number; read_at: string | null };
@@ -11,17 +12,19 @@ const maxAttempts = 6;
 const retryWindowMs = 23 * 3_600_000;
 
 export async function notificationEmailData(db: Db, actor: Actor) {
-  if (!notificationEmailEnabled()) return null;
-  const [preference, provider, deliveries] = await Promise.all([
+  if (process.env.WALSHKEN_NOTIFICATION_EMAIL_ENABLED==="0") return null;
+  const provider=await resendSettings(db).catch(()=>null);
+  if (!notificationEmailEnabled(provider)) return null;
+  const [preference, deliveries] = await Promise.all([
     one<Preference>(db, "SELECT enabled,revision FROM notification_email_preferences WHERE employee_id=? AND org_id=?", actor.id, actor.org_id),
-    one(db, "SELECT id FROM integrations WHERE id='resend' AND enabled=1"),
     all(db, "SELECT id,status,attempts,created_at,sent_at,error_code FROM notification_email_outbox WHERE employee_id=? AND org_id=? ORDER BY created_at DESC,id DESC LIMIT 20", actor.id, actor.org_id),
   ]);
   return { enabled: preference?.enabled === 1, revision: preference?.revision ?? 0, providerConfigured: Boolean(provider), deliveries };
 }
 
 export async function saveNotificationEmailPreference(db: Db, actor: Actor, data: Record<string, unknown>) {
-  if (!notificationEmailEnabled()) return fail(404, "Email notification preferences are unavailable.");
+  if (!notificationEmailEnabled() && (process.env.WALSHKEN_NOTIFICATION_EMAIL_ENABLED!==undefined
+    || !notificationEmailEnabled(await resendSettings(db).catch(()=>null)))) return fail(404, "Email notification preferences are unavailable.");
   if (typeof data.enabled !== "boolean") return fail(400, "Choose whether to receive email notifications.");
   if ((data.employee != null && data.employee !== actor.id) || (data.employeeId != null && data.employeeId !== actor.id)) return fail(403, "You can change only your own notification preferences.");
   const enabled = data.enabled ? 1 : 0;
@@ -40,10 +43,8 @@ export async function saveNotificationEmailPreference(db: Db, actor: Actor, data
 }
 
 function workflowPayload(from: string, to: string): EmailPayload {
-  let origin: URL;
-  try { origin = new URL(process.env.WALSHKEN_STAFF_EMAIL_ORIGIN || process.env.WALSHKEN_SITE_URL || "https://www.walshken.com"); }
-  catch { return fail(503, "The notification link is awaiting configuration."); }
-  if (origin.protocol !== "https:" || origin.username || origin.password || origin.pathname !== "/" || origin.search || origin.hash) return fail(503, "The notification link is awaiting configuration.");
+  const origin = resendPortalOrigin("staff");
+  if (!origin) return fail(503, "The notification link is awaiting configuration.");
   return { from, to, subject: "New Walshken workspace notification", text: `You have a new update in your Walshken staff workspace.\n\nSign in to read it: ${new URL("/staff/notifications", origin).href}\n\nEmail notifications are enabled in your personal notification preferences. You can turn them off on the same page. Sensitive message, payroll, document and employee details are available only after sign-in.` };
 }
 
@@ -69,14 +70,13 @@ async function finish(db: Db, delivery: Delivery, status: string, error: string 
 /** Bounded worker: no network calls unless a new notification was explicitly opted into. */
 export async function processNotificationEmails(db: Db, budgetMs = 12_000) {
   const result = { enabled: notificationEmailEnabled(), provider: "disconnected", processed: 0, sent: 0, retry: 0, skipped: 0, failed: 0 };
-  if (!result.enabled || budgetMs < 1_000) return result;
+  if (budgetMs < 1_000 || process.env.WALSHKEN_NOTIFICATION_EMAIL_ENABLED==="0") return result;
   const deadline = Date.now() + Math.min(budgetMs, 20_000);
-  const integration = await one<{ configuration: string }>(db, "SELECT configuration FROM integrations WHERE id='resend' AND enabled=1");
-  if (!integration) return result;
-  let settings: { apiKey: string; from: string };
+  let settings: ResendSettings|null;
   try {
-    settings = await decryptSettings("resend", integration.configuration) as typeof settings;
-    validateEmailSettings(settings);
+    settings = await resendSettings(db);
+    result.enabled=notificationEmailEnabled(settings);
+    if (!result.enabled || !settings) return result;
     workflowPayload(settings.from, "pending@example.invalid");
   } catch { result.provider = "configuration_error"; return result; }
   result.provider = "configured";

@@ -29,9 +29,11 @@ The DKIM value is a public DNS verification key, not an API credential.
 
 After the records resolve, verify `notify.walshken.com` in Resend. Create a sending-only API key restricted to this domain, then save that protected key and an address such as `staff@notify.walshken.com` in the Staff Portal's Super Admin integration settings. The example is a sending identity; it does not create a receiving mailbox.
 
-The deployment's staff-email origin must be `https://www.walshken.com`. The application never puts its API key, session token, payroll values, or private notification body in an email. A recipient follows the secure portal link and signs in to view the notification.
+In **Staff → Integrations → Resend**, enter the **Sending API key** and **Verified sender address**, then choose **Save credentials**. New connections default to enabled. **Send Resend test** checks the sender with Resend's simulated test address. The same saved sender is used for client signup and recovery, staff access codes, notifications and authorized guest meeting email. External meeting invitations must be enabled and allowed by organization policy.
 
-Each employee must enable email notifications themselves. Opting out cancels pending delivery for that employee. Disabled, suspended, or ended accounts must not receive queued notifications. Provider acceptance and inbox delivery are separate states; a successful API response does not establish inbox receipt.
+Client email delivery status uses a Resend webhook. Register the deployment's HTTPS URL ending in `/api/client-email/resend` for `email.delivered`, `email.delivery_delayed`, `email.bounced`, `email.complained` and `email.failed`. Save its signing secret in the same Resend settings. Provider acceptance and inbox delivery are tracked separately.
+
+Preview emails use their Preview hostname. Set the production staff-email origin to `https://www.walshken.com` for external invitations. Notification email includes a secure portal link and the recipient signs in to view the update. Each employee and client can opt in to email updates. Employee opt-out cancels their pending delivery, and suspended or ended accounts are excluded. Scheduled reminders and retry delivery run through the authorized background scheduler.
 
 ## Release limitation
 
