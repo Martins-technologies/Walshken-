@@ -1,6 +1,6 @@
 # Walshken immigration case file
 
-Review branch `codex/walshken-client-portal`, based on `37567743f628188236bebe127c236c1c12368f4d`. The [Walshken Preview](https://walshken-git-codex-walshken-client-portal-martins-technologies.vercel.app) serves the earlier build while hosted casework QA is paused. Any casework upgrade must use an authorized, data-less database branch under the original **Walshken** Supabase project `ssggjxyexwkshtcypsaq`. The existing shared QA schema inherits database-job privileges, so the upgrade preflight rejects that target.
+Review branch `codex/walshken-client-portal`, based on `37567743f628188236bebe127c236c1c12368f4d`. While hosted casework QA is paused, the [Walshken Preview](https://walshken-git-codex-walshken-client-portal-martins-technologies.vercel.app) can build and display the paused status. Staff sign-in, client sign-in, casework, and database-backed settings require an authorized, data-less database branch under the original **Walshken** Supabase project `ssggjxyexwkshtcypsaq`. The existing shared QA schema inherits database-job privileges, so the connected Preview preflight rejects that target.
 
 ## Before and after
 
@@ -42,7 +42,9 @@ Once hosted QA is provisioned, use a fictional applicant and QA staff account. O
 
 ### Hosted QA setup
 
-Verify the Supabase branch belongs to the existing Walshken project before configuring the deployment. Provision the private QA schema with fictional data and ensure jobs and integrations on that branch are isolated. Set the verified branch reference as `WALSHKEN_CASE_FILE_QA_BRANCH_REF` along with the restricted, TLS-verified `DATABASE_URL` on the casework Vercel Preview branch only. The Vercel build checks the exact connection target and database grants before it serves the upgrade.
+Set `WALSHKEN_PREVIEW_DATABASE_PAUSED=1` on the casework Vercel Preview branch while hosted QA is unavailable. This builds the application without a database connection or provider checks. It also blocks the runtime database adapter and shows an unavailable status in both portals.
+
+Verify the Supabase branch belongs to the existing Walshken project before configuring the connected deployment. Provision the private QA schema with fictional data and ensure jobs and integrations on that branch are isolated. Set the verified branch reference as `WALSHKEN_CASE_FILE_QA_BRANCH_REF` along with the restricted, TLS-verified `DATABASE_URL` on the casework Vercel Preview branch only. Remove the paused setting before redeploying. The Vercel build checks the exact connection target and database grants before it serves the connected upgrade.
 
 ### Preview integrations
 

@@ -1,4 +1,9 @@
-if (process.env.VERCEL_ENV === "preview" && process.env.WALSHKEN_CASE_FILE_ENABLED === "1") {
+import { previewDatabasePaused } from "../lib/walshken/preview-database.ts";
+
+const databasePaused = previewDatabasePaused();
+if (databasePaused) console.log("Building Preview with database and provider access paused.");
+
+if (!databasePaused && process.env.VERCEL_ENV === "preview" && process.env.WALSHKEN_CASE_FILE_ENABLED === "1") {
   const schema = process.env.WALSHKEN_CLIENT_PREVIEW_SCHEMA;
   if (!process.env.DATABASE_URL || !schema) throw new Error("Case file Preview is missing its database configuration.");
   try {
@@ -28,7 +33,7 @@ if (process.env.VERCEL_ENV === "preview" && process.env.WALSHKEN_CASE_FILE_ENABL
 
 // Opt-in deployment preflight. Resolve the same saved settings and document
 // bucket as the running application. Never print credentials or provider errors.
-const verification = process.env.WALSHKEN_VERIFY_SERVER_INTEGRATIONS;
+const verification = databasePaused ? undefined : process.env.WALSHKEN_VERIFY_SERVER_INTEGRATIONS;
 if (verification === '1' || verification === 'read-only') {
   const { liveKitSettings, recordingStorage, verifyLiveKitConnection, verifyPrivateStorageAccess, verifyRecordingStorage } = await import('../lib/walshken/livekit.ts');
   let providers;

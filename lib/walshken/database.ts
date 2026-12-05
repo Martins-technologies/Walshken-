@@ -5,6 +5,7 @@ import { Pool, type PoolClient } from "pg";
 import { attachDatabasePool } from "@vercel/functions";
 import type { PGlite } from "@electric-sql/pglite";
 import { requireCaseFilePreviewTarget } from "./case-file-preview-target";
+import { previewDatabasePaused } from "./preview-database";
 
 type Result = { rows: unknown[]; count: number };
 type Adapter = {
@@ -168,6 +169,7 @@ export class Db {
   }
 }
 export function workspaceDatabase() {
+  if (previewDatabasePaused()) return null;
   const url = process.env.DATABASE_URL;
   if (url) {
     return new Db(async () => state.walshkenPg ??= pooledPostgres(url));

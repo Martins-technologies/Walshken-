@@ -4,7 +4,7 @@ import { Brand, Icon } from "./brand";
 import { api } from "./ui";
 import "./staff-sign-in.css";
 
-export function SignIn({ready,initial}:{ready:boolean;initial:boolean}){
+export function SignIn({ready,initial,unavailableMessage="Staff access opens when the Walshken database is connected."}:{ready:boolean;initial:boolean;unavailableMessage?:string}){
   const [mode,setMode]=useState(initial?"bootstrap":"login");
   const [notice,setNotice]=useState("");
   const [error,setError]=useState(""),[pending,setPending]=useState(false);
@@ -39,7 +39,7 @@ export function SignIn({ready,initial}:{ready:boolean;initial:boolean}){
     <div className="auth-main"><div className="auth-shell">
       <span className="icon-tile"><Icon name="lock" size={23}/></span>
       <h1>{bootstrap?"Set up Walshken":recovering?"Reset your password":activate?"Activate access or reset password":"Staff sign in"}</h1>
-      <p>{!ready?"Staff access opens when the Walshken database is connected.":bootstrap?"Create the first administrator using the configured work email and setup code.":recovering
+      <p>{!ready?unavailableMessage:bootstrap?"Create the first administrator using the configured work email and setup code.":recovering
         ?"Use one saved recovery code to choose a new password. You’ll still need an authenticator code or a different recovery code to sign in."
         :activate?"Use the one-time code from your administrator to set your password.":"Sign in with your Walshken work email."}</p>
       {ready&&<form className="auth-form" onSubmit={submit} key={mode} aria-busy={pending||undefined}>

@@ -136,8 +136,8 @@ function AuthFrame({children,embedded,compact}:{children:ReactNode;embedded:bool
   </div>;
 }
 
-export function ClientAccess({mode:initial,emailAvailable=true,legacy=false,accountAvailable=true,passwordChanged=false}:{
-  mode:Mode; emailAvailable?:boolean; legacy?:boolean; accountAvailable?:boolean; passwordChanged?:boolean;
+export function ClientAccess({mode:initial,emailAvailable=true,legacy=false,accountAvailable=true,passwordChanged=false,unavailableMessage="Customer access is temporarily unavailable."}:{
+  mode:Mode; emailAvailable?:boolean; legacy?:boolean; accountAvailable?:boolean; passwordChanged?:boolean; unavailableMessage?:string;
 }) {
   const [mode,setMode]=useState(initial),[challenge,setChallenge]=useState<Challenge|null>(null);
   const [email,setEmail]=useState(""),[name,setName]=useState(""),[pending,setPending]=useState<Pending>(null);
@@ -203,7 +203,7 @@ export function ClientAccess({mode:initial,emailAvailable=true,legacy=false,acco
       <p className={styles.eyebrow}>CLIENT PORTAL</p>
       <h1 id="client-access-heading" tabIndex={-1} ref={heading}>{config.title}</h1>
       {formUnavailable?<div className={styles.unavailable}>
-        <p role="status"><Icon name="alert" size={18}/><span>{!accountAvailable?"Customer access is temporarily unavailable.":mode==="register"?"Online account registration is temporarily unavailable.":"Online password reset is temporarily unavailable."}</span></p>
+        <p role="status"><Icon name="alert" size={18}/><span>{!accountAvailable?unavailableMessage:mode==="register"?"Online account registration is temporarily unavailable.":"Online password reset is temporarily unavailable."}</span></p>
         <Link className={styles.primary} href="/contact">Contact Walshken <Icon name="right" size={18}/></Link>
       </div>:<>
         <p className={styles.intro}>{description}</p>
